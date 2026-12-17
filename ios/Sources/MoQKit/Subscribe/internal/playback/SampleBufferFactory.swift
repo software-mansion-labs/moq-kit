@@ -8,7 +8,7 @@ enum SampleBufferFactory {
 
     // MARK: - Video Format Descriptions
 
-    static func makeVideoFormatDescription(from config: Moq.Video) throws
+    static func makeVideoFormatDescription(from config: Moq.Media.Video) throws
         -> CMFormatDescription
     {
         guard let descData = config.description else {
@@ -135,7 +135,7 @@ enum SampleBufferFactory {
 
     // MARK: - Audio Format Descriptions
 
-    static func makeAudioFormatDescription(from config: Moq.Audio) throws
+    static func makeAudioFormatDescription(from config: Moq.Media.Audio) throws
         -> CMFormatDescription
     {
         let codec = config.codec.lowercased()

@@ -35,7 +35,7 @@ final class VideoFrameProcessor: @unchecked Sendable {
     private let codedHeight: Int32
     private var formatDescription: CMFormatDescription?
 
-    init(config: Moq.Video) throws {
+    init(config: Moq.Media.Video) throws {
         guard let codec = FrameVideoCodec(string: config.codec) else {
             throw SessionError.unsupportedCodec(config.codec)
         }

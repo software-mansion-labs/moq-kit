@@ -38,11 +38,22 @@ final class MediaFrameStream: @unchecked Sendable {
 
 struct MediaSubscriptionKey: Hashable, Sendable {
     let name: String
-    let container: Moq.Container
+    let broadcast: String?
+    let container: Moq.Media.Container
 
     init(_ request: MediaTrackRequest) {
-        self.name = request.name
         self.container = request.container.rawContainer
+        switch request.rendition {
+        case .audio(let id, let config):
+            name = config.track ?? id
+            broadcast = config.broadcast
+        case .video(let id, let config):
+            name = config.track ?? id
+            broadcast = config.broadcast
+        case nil:
+            name = request.name
+            broadcast = nil
+        }
     }
 }
 
@@ -62,12 +73,15 @@ final class MediaSubscriptionRegistry: @unchecked Sendable {
     /// Returns a downstream compressed-frame stream for a media track.
     ///
     /// The first subscriber for a key creates the upstream MoQ media subscription and chooses
-    /// its `maxLatencyMs`; later subscribers share those compressed frames while keeping their
+    /// its maximum delay; later subscribers share those compressed frames while keeping their
     /// own decoder/renderer/processor state.
     func subscribeMedia(
         _ request: MediaTrackRequest,
         bufferingPolicy: MediaTrackBufferingPolicy = .unbounded
     ) throws -> MediaFrameStream {
+        guard request.container != .unknown else {
+            throw SessionError.invalidConfiguration("Unsupported media container")
+        }
         let key = MediaSubscriptionKey(request)
 
         let result: Result<MediaFrameStream, Error> = lock.withLock {
@@ -80,11 +94,20 @@ final class MediaSubscriptionRegistry: @unchecked Sendable {
 
             let created = MediaFrameHub(
                 subscribe: { [broadcast] in
-                    try await broadcast.subscribeMedia(
-                        name: request.name,
-                        container: request.container.rawContainer,
-                        subscription: Moq.Subscription(
-                            latencyMaxMs: request.targetBuffering.millisecondsUInt64Clamped)
+                    // A direct compressed-track request supplies framing without a catalog rendition.
+                    let rendition = request.rendition ?? .video(
+                        id: request.name,
+                        config: .init(
+                            codec: "", description: nil, coded: nil, displayAspect: nil,
+                            bitrate: nil, framerate: nil, container: request.container.rawContainer)
+                    )
+                    return try await Moq.Media.TrackConsumer.subscribe(
+                        broadcast: broadcast,
+                        config: Moq.Media.TrackConfig(
+                            rendition: rendition,
+                            subscription: Moq.Subscription(delay: Moq.Delay(
+                                min: nil, max: max(0, request.targetBuffering.milliseconds / 1_000)))
+                        )
                     )
                 }
             ) { [weak self] hub in
@@ -114,7 +137,7 @@ final class MediaSubscriptionRegistry: @unchecked Sendable {
 fileprivate final class MediaFrameHub: @unchecked Sendable {
     private typealias Continuation = AsyncThrowingStream<MediaFrame, Error>.Continuation
     fileprivate typealias FinishHandler = @Sendable (MediaFrameHub) -> Void
-    fileprivate typealias Subscribe = @Sendable () async throws -> Moq.MediaConsumer
+    fileprivate typealias Subscribe = @Sendable () async throws -> Moq.Media.TrackConsumer
 
     // The (async) upstream subscribe runs on the shared read task; subscribers are
     // created from non-async contexts.
@@ -122,7 +145,7 @@ fileprivate final class MediaFrameHub: @unchecked Sendable {
     private let onFinished: FinishHandler
     private let lock = UnfairLock()
 
-    private var consumer: Moq.MediaConsumer?
+    private var consumer: Moq.Media.TrackConsumer?
     private var continuations: [UUID: Continuation] = [:]
     private var readTask: Task<Void, Never>?
     private var finished = false
@@ -196,12 +219,14 @@ fileprivate final class MediaFrameHub: @unchecked Sendable {
             }
 
             while !Task.isCancelled {
-                guard let frame = try await consumer.next() else {
+                guard let read = try await consumer.next() else {
                     finishAll(throwing: nil, cancelUpstream: false)
                     return
                 }
                 guard !Task.isCancelled else { break }
-                yield(MediaFrame(frame))
+                if case .frame(let frame) = read {
+                    yield(try MediaFrame(frame))
+                }
             }
 
             finishAll(throwing: nil, cancelUpstream: true)
@@ -212,7 +237,7 @@ fileprivate final class MediaFrameHub: @unchecked Sendable {
         }
     }
 
-    private func currentConsumer() -> Moq.MediaConsumer? {
+    private func currentConsumer() -> Moq.Media.TrackConsumer? {
         lock.withLock { consumer }
     }
 

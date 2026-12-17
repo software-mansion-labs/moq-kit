@@ -26,7 +26,7 @@ public struct VideoTrackConfig: Sendable {
     /// Frame rate in frames per second. `nil` when not specified.
     public let framerate: Double?
 
-    init(_ raw: Moq.Video) {
+    init(_ raw: Moq.Media.Video) {
         self.codec = raw.codec
         self.coded = raw.coded.map { VideoSize(width: $0.width, height: $0.height) }
         self.displayRatio = raw.displayAspect.map { VideoSize(width: $0.width, height: $0.height) }
@@ -54,7 +54,7 @@ public struct AudioTrackConfig: Sendable {
     /// Target bitrate in bits per second. `nil` when not specified.
     public let bitrate: UInt64?
 
-    init(_ raw: Moq.Audio) {
+    init(_ raw: Moq.Media.Audio) {
         self.codec = raw.codec
         self.sampleRate = raw.sampleRate
         self.channelCount = raw.channelCount
@@ -85,9 +85,9 @@ public struct VideoTrackInfo: TrackInfo, Sendable {
     /// Codec, resolution, and format parameters for this video rendition.
     public let config: VideoTrackConfig
 
-    let rawConfig: Moq.Video
+    let rawConfig: Moq.Media.Video
 
-    init(name: String, config: Moq.Video) {
+    init(name: String, config: Moq.Media.Video) {
         self.name = name
         self.rawConfig = config
         self.config = VideoTrackConfig(config)
@@ -101,9 +101,9 @@ public struct AudioTrackInfo: TrackInfo, Sendable {
     /// Codec, sample rate, and channel configuration for this audio rendition.
     public let config: AudioTrackConfig
 
-    let rawConfig: Moq.Audio
+    let rawConfig: Moq.Media.Audio
 
-    init(name: String, config: Moq.Audio) {
+    init(name: String, config: Moq.Media.Audio) {
         self.name = name
         self.rawConfig = config
         self.config = AudioTrackConfig(config)
@@ -116,7 +116,7 @@ public struct AudioTrackInfo: TrackInfo, Sendable {
 /// same broadcast path. Use ``Catalog/playableVideoTracks`` and
 /// ``Catalog/playableAudioTracks`` when you want tracks MoQKit can attempt to play.
 public struct Catalog: Sendable {
-    /// The relay path that identifies this broadcast (e.g. `"live/game1"`).
+    /// The relay path relative to the subscription prefix.
     public let path: String
     /// Available video renditions. Typically one entry per resolution/bitrate tier.
     public let videoTracks: [VideoTrackInfo]
@@ -127,7 +127,7 @@ public struct Catalog: Sendable {
 
     init(
         path: String,
-        catalog: Moq.Catalog,
+        catalog: Moq.Media.Catalog,
         mediaSource: BroadcastMediaSource
     ) {
         self.path = path
@@ -147,7 +147,7 @@ public struct Catalog: Sendable {
 /// raw MoQ object tracks such as chat, telemetry, or app-defined messages. Advanced callers
 /// that already know a media track's container can also use ``subscribeMedia(_:)`` directly.
 public struct Broadcast: Sendable {
-    /// The relay path that identifies this broadcast (e.g. `"live/game1"`).
+    /// The relay path relative to the subscription prefix.
     public let path: String
 
     let mediaSource: BroadcastMediaSource
@@ -196,9 +196,9 @@ public struct Broadcast: Sendable {
             let task = Task.detached {
                 defer { continuation.finish() }
 
-                let catalogConsumer: Moq.CatalogConsumer
+                let catalogConsumer: Moq.Media.CatalogConsumer
                 do {
-                    catalogConsumer = try await self.consumer.subscribeCatalog()
+                    catalogConsumer = try await Moq.Media.CatalogConsumer.subscribe(broadcast: self.consumer)
                 } catch {
                     KitLogger.session.error(
                         "Failed to subscribe to catalog for \(self.path): \(error)")
@@ -240,11 +240,11 @@ public struct Broadcast: Sendable {
 /// so cancellation works whichever side wins the race.
 private final class CatalogConsumerBox: @unchecked Sendable {
     private let lock = UnfairLock()
-    private var consumer: Moq.CatalogConsumer?
+    private var consumer: Moq.Media.CatalogConsumer?
     private var cancelled = false
 
     /// Returns false when the stream was already cancelled; the consumer is cancelled in place.
-    func set(_ consumer: Moq.CatalogConsumer) -> Bool {
+    func set(_ consumer: Moq.Media.CatalogConsumer) -> Bool {
         let shouldCancel = lock.withLock {
             if cancelled {
                 return true
@@ -305,7 +305,7 @@ public final class BroadcastSubscription: @unchecked Sendable {
     private let lock = UnfairLock()
     private weak var session: Session?
     private let broadcastsContinuation: AsyncStream<Broadcast>.Continuation
-    private var announced: Moq.Announced?
+    private var announced: Moq.AnnounceConsumer?
     private var observeTask: Task<Void, Never>?
     private var finished = false
 
@@ -313,7 +313,7 @@ public final class BroadcastSubscription: @unchecked Sendable {
         lock.withLock { finished }
     }
 
-    init(prefix: String, session: Session, announced: Moq.Announced) {
+    init(prefix: String, session: Session, consumer: Moq.OriginConsumer, announced: Moq.AnnounceConsumer) {
         self.prefix = prefix
         self.session = session
         self.announced = announced
@@ -323,49 +323,68 @@ public final class BroadcastSubscription: @unchecked Sendable {
         self.broadcastsContinuation = continuation
 
         continuation.onTermination = { [weak self] _ in
-            self?.finish(cancelAnnounced: true, unregister: true)
+            self?.finish()
         }
 
-        observeTask = Task { [weak self] in
-            guard let self else { return }
-            await self.observeAnnouncements()
+        lock.withLock {
+            observeTask = Task { [weak self] in
+                await self?.observeAnnouncements(consumer: consumer)
+            }
         }
     }
 
     /// Cancels the subscription and allows the same prefix to be subscribed again.
     public func cancel() {
-        finish(cancelAnnounced: true, unregister: true)
+        finish()
     }
 
-    private func observeAnnouncements() async {
-        guard let announced else {
-            finish(cancelAnnounced: false, unregister: true)
-            return
+    private func observeAnnouncements(consumer: Moq.OriginConsumer) async {
+        guard let announced = lock.withLock({ self.announced }) else { return }
+        let scope = prefix.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        var watchers: [String: Task<Void, Never>] = [:]
+        defer {
+            for watcher in watchers.values { watcher.cancel() }
+            finish()
         }
 
-        while !Task.isCancelled {
-            do {
-                guard let announcement = try await announced.next() else {
-                    finish(cancelAnnounced: false, unregister: true)
-                    return
+        do {
+            while !Task.isCancelled, let event = try await announced.next() {
+                switch event {
+                case .present(let announcement):
+                    let path = announcement.prefix
+                    guard watchers[path] == nil else { continue }
+                    let relativePath = scope.isEmpty ? path : String(path.dropFirst(scope.count + 1))
+                    watchers[path] = Task { [weak self] in
+                        await self?.follow(path: path, relativePath: relativePath, consumer: consumer)
+                    }
+                case .absent(let announcement):
+                    watchers.removeValue(forKey: announcement.prefix)?.cancel()
+                case .unknown:
+                    continue
                 }
-                guard !Task.isCancelled else { break }
-
-                let broadcast = Broadcast(
-                    path: announcement.path,
-                    consumer: announcement.broadcast
-                )
-                yield(broadcast)
-            } catch MoqError.Cancelled {
-                break
-            } catch {
-                KitLogger.session.error(
-                    "Announcement stream failed for prefix \(self.prefix): \(error)")
-                break
             }
+        } catch MoqError.Cancelled {
+        } catch {
+            KitLogger.session.error(
+                "Announcement stream failed for prefix \(self.prefix): \(error)")
         }
+    }
 
-        finish(cancelAnnounced: false, unregister: true)
+    private func follow(path: String, relativePath: String, consumer: Moq.OriginConsumer) async {
+        do {
+            let following = try consumer.follow(path: path)
+            defer { following.cancel() }
+            while !Task.isCancelled {
+                let broadcast = try await following.available()
+                guard !Task.isCancelled else { return }
+                if let broadcast {
+                    yield(Broadcast(path: relativePath, consumer: broadcast))
+                }
+            }
+        } catch {
+            guard !Task.isCancelled else { return }
+            KitLogger.session.error("Failed to resolve broadcast at \(path): \(error)")
+        }
     }
 
     private func yield(_ broadcast: Broadcast) {
@@ -383,8 +402,8 @@ public final class BroadcastSubscription: @unchecked Sendable {
         }
     }
 
-    private func finish(cancelAnnounced: Bool, unregister: Bool) {
-        let state = lock.withLock { () -> (Moq.Announced?, Task<Void, Never>?)? in
+    private func finish() {
+        let state = lock.withLock { () -> (Moq.AnnounceConsumer?, Task<Void, Never>?)? in
             guard !finished else { return nil }
             finished = true
 
@@ -399,13 +418,8 @@ public final class BroadcastSubscription: @unchecked Sendable {
         guard let state else { return }
 
         state.1?.cancel()
-        if cancelAnnounced {
-            state.0?.cancel()
-        }
+        state.0?.cancel()
         broadcastsContinuation.finish()
-
-        if unregister {
-            unregisterFromSession()
-        }
+        unregisterFromSession()
     }
 }

@@ -193,16 +193,18 @@ public final class Publisher: @unchecked Sendable {
 
     /// The underlying Moq broadcast producer, created by ``Session/publish(path:publisher:)``
     /// at the broadcast path. Tracks cannot start before it is attached.
-    internal private(set) var broadcast: Moq.BroadcastProducer?
+    private var route: Moq.Route?
+    internal var broadcast: Moq.BroadcastProducer? { route?.broadcast }
 
     internal let clock = PublisherClock()
 
-    internal func attachBroadcast(_ broadcast: Moq.BroadcastProducer) throws {
+    internal func attachRoute(_ route: Moq.Route) throws {
         try PublishControl.sync {
             guard currentState == .idle, self.broadcast == nil else {
                 throw SessionError.invalidConfiguration("Publisher is already registered with a session")
             }
-            self.broadcast = broadcast
+            try route.announce()
+            self.route = route
         }
     }
 
@@ -377,8 +379,13 @@ public final class Publisher: @unchecked Sendable {
         for desc in audioDescriptors { desc.track.stopOwned() }
         for desc in dataDescriptors { desc.track.stopOwned() }
         activeDataTracks.removeAll()
-        try? broadcast?.finish()
-        broadcast = nil
+        if let broadcast {
+            if let catalog = try? Moq.Media.CatalogProducer(broadcast: broadcast) {
+                try? catalog.finish()
+            }
+            try? broadcast.close()
+        }
+        route = nil
         clock.reset()
         transition(to: finalState)
         stateContinuation.finish()
@@ -406,13 +413,13 @@ public final class Publisher: @unchecked Sendable {
     }
 
     private func mediaOutput(
-        for track: PublishedMediaTrack, broadcast: Moq.BroadcastProducer, format: String
+        for track: PublishedMediaTrack, makeProducer: @escaping (Data) throws -> Moq.Media.TrackProducer
     ) -> MediaTrackOutput {
         let events = eventsContinuation
         let id = UUID()
         track.outputID = id
         return MediaTrackOutput(
-            broadcast: broadcast, format: format,
+            makeProducer: makeProducer,
             onActive: { [weak track] in
                 PublishControl.queue.async {
                     guard let track, track.outputID == id, track.currentState != .stopped else { return }
@@ -442,7 +449,12 @@ public final class Publisher: @unchecked Sendable {
                 }
                 let encoder = VideoEncoder(config: desc.config)
                 let gate = CaptureFrameGate()
-                let output = self.mediaOutput(for: track, broadcast: broadcast, format: desc.config.format)
+                let output = self.mediaOutput(for: track) { initData in
+                    try Moq.Media.TrackProducer.video(
+                        broadcast: broadcast,
+                        initData: Moq.Media.VideoInit(format: desc.config.format, data: initData)
+                    )
+                }
                 track.transition(to: .starting)
                 do {
                     try encoder.start(onError: output.fail) { frame in
@@ -485,7 +497,12 @@ public final class Publisher: @unchecked Sendable {
                 }
                 let encoder = AudioEncoder(config: desc.config)
                 let gate = CaptureFrameGate()
-                let output = self.mediaOutput(for: track, broadcast: broadcast, format: desc.config.format)
+                let output = self.mediaOutput(for: track) { initData in
+                    try Moq.Media.TrackProducer.audio(
+                        broadcast: broadcast,
+                        initData: Moq.Media.AudioInit(format: desc.config.format, data: initData)
+                    )
+                }
                 track.transition(to: .starting)
                 do {
                     try encoder.start(onError: output.fail) { frame in
@@ -519,7 +536,8 @@ public final class Publisher: @unchecked Sendable {
 
     private func startObjectTrack(_ desc: DataTrackDescriptor, broadcast: Moq.BroadcastProducer) throws {
         let active = DataTrack()
-        let producer = try broadcast.publishTrack(name: desc.track.name, info: nil)
+        let producer = try broadcast.publishTrack(
+            name: desc.track.name, info: Moq.TrackInfo(maxAge: 5, timescale: 1_000_000))
         active.producer = producer
         active.emitter = desc.emitter
         desc.emitter.attach(producer, clock: clock)

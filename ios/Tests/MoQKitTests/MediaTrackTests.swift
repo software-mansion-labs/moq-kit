@@ -7,6 +7,9 @@ final class MediaTrackTests: XCTestCase {
     func testMediaContainerConvertsToMoqContainer() {
         XCTAssertEqual(MediaContainer(.legacy), .legacy)
         XCTAssertEqual(MediaContainer(.loc), .loc)
+        XCTAssertEqual(MediaContainer(.raw), .raw)
+        XCTAssertEqual(MediaContainer(.cts), .cts)
+        XCTAssertEqual(MediaContainer(.unknown), .unknown)
 
         let initializationData = Data([0x01, 0x02])
         XCTAssertEqual(
@@ -16,6 +19,9 @@ final class MediaTrackTests: XCTestCase {
 
         XCTAssertEqual(MediaContainer.legacy.rawContainer, .legacy)
         XCTAssertEqual(MediaContainer.loc.rawContainer, .loc)
+        XCTAssertEqual(MediaContainer.raw.rawContainer, .raw)
+        XCTAssertEqual(MediaContainer.cts.rawContainer, .cts)
+        XCTAssertEqual(MediaContainer.unknown.rawContainer, .unknown)
         XCTAssertEqual(
             MediaContainer.cmaf(initializationData: initializationData).rawContainer,
             .cmaf(init: initializationData)
@@ -65,10 +71,10 @@ final class CatalogTrackValidationTests: XCTestCase {
         let producer = try Moq.BroadcastProducer()
         return Catalog(
             path: path,
-            catalog: Moq.Catalog(
+            catalog: Moq.Media.Catalog(
                 video: [:],
                 audio: [
-                    "audio": Moq.Audio(
+                    "audio": Moq.Media.Audio(
                         codec: "opus",
                         description: nil,
                         sampleRate: 48_000,
@@ -80,7 +86,8 @@ final class CatalogTrackValidationTests: XCTestCase {
                 display: nil,
                 rotation: nil,
                 flip: nil,
-                sections: [:]
+                sections: [:],
+                timestamp: .unscaled(0)
             ),
             mediaSource: BroadcastMediaSource(consumer: try producer.consume())
         )
