@@ -1,19 +1,17 @@
 package com.swmansion.moqkit.publish
 
-import dev.moq.BroadcastProducer
 import dev.moq.Frame
-import dev.moq.Init
-import dev.moq.MediaProducer
+import dev.moq.Timestamp
+import dev.moq.media.TrackProducer
 
 /** One encoder generation; late callbacks cannot recreate a finished media track. */
 internal class MediaTrackOutput(
-    private val broadcast: BroadcastProducer,
-    private val format: String,
+    private val createProducer: (ByteArray) -> TrackProducer,
     private val onActive: () -> Unit,
     private val onError: (Exception) -> Unit,
 ) {
     private var closed = false
-    private var producer: MediaProducer? = null
+    private var producer: TrackProducer? = null
 
     @Synchronized
     fun write(data: ByteArray, initData: ByteArray?, timestampUs: Long) {
@@ -21,10 +19,10 @@ internal class MediaTrackOutput(
         try {
             if (producer == null) {
                 if (initData == null) return
-                producer = broadcast.publishMedia(Init(format = format, data = initData, video = null))
+                producer = createProducer(initData)
                 onActive()
             }
-            producer?.writeFrame(Frame(payload = data, timestampUs = timestampUs.toULong()))
+            producer?.writeFrame(Frame(payload = data, timestamp = Timestamp(timestampUs.toULong(), 1_000_000uL)))
         } catch (e: Exception) {
             fail(e)
         }
@@ -40,7 +38,8 @@ internal class MediaTrackOutput(
     @Synchronized
     fun finish() {
         closed = true
-        try { producer?.finish() } catch (_: Exception) {}
+        // Finishing retains the rendition for late readers. Closing releases it with this encoder run.
+        try { producer?.cut() } catch (_: Exception) {}
         try { producer?.close() } catch (_: Exception) {}
         producer = null
     }

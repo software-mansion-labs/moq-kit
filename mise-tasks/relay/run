@@ -17,5 +17,5 @@ if [[ $# -gt 0 ]]; then
   esac
 fi
 
-cd "$MISE_PROJECT_ROOT/vendor/moq"
-just relay
+cd "$MISE_PROJECT_ROOT/vendor/moq/demo/relay"
+exec cargo run --bin moq-relay -- localhost.toml

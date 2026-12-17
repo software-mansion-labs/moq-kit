@@ -22,8 +22,17 @@ moq-kit is an **active preview**: public APIs, packaging, and codec coverage can
 **Install — Android (Maven Central):**
 
 ```kotlin
+repositories {
+    google()
+    mavenCentral()
+    maven("https://maven.moq.dev") {
+        content { includeGroup("dev.moq") }
+    }
+}
 dependencies { implementation("com.swmansion.moqkit:moqkit:<latest release>") }
 ```
+
+Android builds using MoQ 0.22 dependencies need a Kotlin 2.4-compatible toolchain.
 
 Fill in `<latest release>` from https://github.com/software-mansion-labs/moq-kit/releases. Both pins are exact on purpose — loosen the SPM one (`.upToNextMinor(from:)`) only if you mean to track preview releases as they land.
 
@@ -113,11 +122,11 @@ Captures, previews, encoder configs, and permissions are in the publishing refer
 
 ## Shared concepts (both platforms)
 
-- **Catalogs:** `broadcast.catalogs()` streams catalog updates — each element **replaces** the previous; the stream ending means the broadcast went away (mark it offline). It often ends by **throwing** rather than completing — a producer that disappears surfaces as `MoqException$Mux: json: remote error: code=…` out of `collect`, so handle the exception and the clean completion identically (both demo apps and react-native-moq do). Always select from `playableVideoTracks` / `playableAudioTracks` (device-filtered on Android and for iOS audio; iOS video playability is codec-family recognition only), not the raw lists; per-track `isPlayable`/`unsupportedReason` explain exclusions (they live on the concrete `VideoTrackInfo`/`AudioTrackInfo`, not the base `TrackInfo`). Video codec strings: `"avc1"`, `"hev1"`, `"av01"`; audio: `"mp4a.40.2"`/`"aac"` (Android-published tracks advertise `"aac"`), `"opus"`. AV1 is **playback-only** — neither platform publishes it, and Apple-side decode is iPhone 15 Pro-class hardware, not a general capability.
-- **Broadcast paths are prefix-relative:** subscribing with prefix `"live"` reports broadcast `live/game` as `path: "game"` — subscribe with `""` to see full paths.
+- **Catalogs:** Each value from `broadcast.catalogs()` replaces the previous catalog. A producer going offline can end collection normally or report a MoQ error. Mark the broadcast offline in either case. Select from `playableVideoTracks` and `playableAudioTracks`. Android filters by decoder availability, and iOS checks codec family for video and decoder support for audio. Inspect the concrete track's `isPlayable` and `unsupportedReason` to see why it was excluded.
+- **Broadcast paths are prefix-relative.** Subscribing with `"live"` reports `live/game` as `"game"` and reports a broadcast at exactly `live` as `""`. Subscribe with `""` to receive full paths within the relay origin.
 - **Three observation channels on `Player`** — don't mix them up: **events** (lifecycle milestones — `player.init`, `playback.start`, `track.ready`, `track.switch`, `track.stall.start`, `rebuffer.end`, `decode.error` — wire values; Kotlin matches the `PlayerEventName` enum; not replayed), **stats** (`PlaybackStats` at ~1 s cadence — latency, fps, bitrates, `StallStats`, `timeToFirst`, buffer depths, drops, switches), and **diagnostics** (typed per-frame `PipelineEvent` — `frameDropped` with `DropStage`/`DropReason`, `stallStarted`, `latencySample`, … — bounded at 256 drop-oldest — Android hands every caller the same shared flow — and never backpressures playback; for logging/telemetry only).
 - **Publisher states:** `Idle / Publishing / Stopped / Error(message)`. Session teardown stops its publishers. Audio/video return `PublishedMediaTrack` with requested `isEnabled` and async/suspend `setEnabled(bool)`; states are `Idle / Disabled / Starting / Active / Failed(message) / Stopped`. Raw data returns `PublishedTrack` with state and terminal `stop()` only. Publisher, track, and capture cleanup awaits teardown. Empty publishers stay open until explicit stop or session end.
-- **`TrackDelivery`** for raw track subscription: `monotonic` (default) skips late groups — right for newest-value-wins live state; `arrival` delivers every group in order — right for chat and anything lossless.
+- **`TrackDelivery`** controls raw track subscriptions. `monotonic` skips late groups and suits live state where the newest value wins. `arrival` emits groups as they arrive, including late arrivals, and suits chat. On Android, `TrackObject.groupSequence` is a group start in the track's timescale for timed tracks, or the group's unscaled key for untimed tracks.
 
 ## Critical rules
 
@@ -137,15 +146,16 @@ Captures, previews, encoder configs, and permissions are in the publishing refer
 
 | Symptom | Likely cause |
 | --- | --- |
-| No broadcasts ever arrive | Relay URL missing the namespace path (`/anon` locally) — the relay answers `NotFound` (`code=13`) and nothing surfaces; or `subscribe()` ran before the session reached connected |
+| No broadcasts ever arrive | Check that `subscribe()` ran after connection and that the relay URL and subscription prefix include the publisher's path. The local stream task defaults to the `/anon` namespace. |
 | Publishing "works" but subscribers get no media | Captures were never started — `publisher.start()` does not start them (rule 3) |
 | No microphone audio | iOS: `AVAudioSession` isn't on a record-capable category. Android: check `RECORD_AUDIO` and the error thrown by `MicrophoneCapture.start()` |
 | Android: audio plays, video is black | No surface set, or a stale one after `surfaceDestroyed` — null it there and only re-apply a surface that `isValid` |
 | iOS: audio plays, video is black | `player.videoLayer` was never added to a layer hierarchy or never sized — nothing renders until it's in the tree and `play()` has run |
 | `track.ready` / `playback.start` never fire | Subscribed after `play()`, or (iOS) the returned `PlayerEventSubscription` wasn't retained |
 | Data-track sends disappear | Sent before `publisher.start()` or after `stop()` — dropped silently on both platforms; gate sends on publisher state |
-| Nothing recovers after a network blip | Sessions are one-shot; on Android a `Closed` you didn't ask for **is** the failure signal. Build a new `Session` — but log `Error(message)` if you see it, it carries the only description of what went wrong |
-| A remote error carries a bare `code=N` | Codes are `moq_net::Error` discriminants: `13` NotFound, `24` Dropped "producer dropped without finishing", `25` Closed, `26` Lagged; full list in moq-net's `error.rs` (`vendor/moq/rs/moq-net/src/error.rs` in a moq-kit checkout) |
+| Nothing recovers after a network blip | Observe session state. After a terminal error or an unexpected close, create a fresh `Session` and restore publications or subscriptions on it. |
+| Android reports a protocol error | Use the reported error kind and message to diagnose it. A wire code needs its protocol version and session or stream scope to interpret it. |
+| Raw or CTS media is missing on an older MoQ Lite route | These containers use transport timestamps and require moq-lite-07 on every hop. Legacy, LOC, and CMAF carry their own media timing. |
 | Publication still active during teardown | Await `Publisher.stop()` / `PublishedTrack.stop()`; canceling UI observation alone does not stop media |
 | A publisher's own broadcast shows up in its subscriber list | Same session publishing and subscribing the same prefix (rule 9) — filter by prefix-relative path |
 | Custom source: A/V drifts apart, or video freezes while audio keeps playing | Frame timestamps aren't in the same clock domain as the publisher's other tracks (rule 11) |
@@ -165,7 +175,7 @@ KitLogger.setNativeLogLevel("debug")   // "error"/"warn"/"info"/"debug"/"trace";
 NativeLogging.setLogLevel("debug")     // same levels; invalid values are ignored with a warning
 ```
 
-Android native logs land in **logcat under the tag `MoQNative`**, but only when the native library was built with the `android-logcat` cargo feature (`moq-ffi` → `moq-native` → `tracing-android`); without it the `tracing` subscriber writes to stderr, which Android discards. A successful `setLogLevel` call with no `MoQNative` lines afterwards means the feature is off in the artifact you are using — fall back to session/publisher state and player events there.
+The published MoQ 0.22 Android library writes native logs to **logcat under the tag `MoQNative`**.
 
 iOS also logs through `os_log` under subsystem `com.swmansion.MoQKit` (categories `session`, `transport`, `catalog`, `media`, `player`, `publish`) — filter Console.app on it. Per-frame drop/stall detail is on the player's diagnostics channel, not in these logs.
 
@@ -173,7 +183,7 @@ The iOS `publish` category logs track state and enable changes, camera/microphon
 
 ## Testing against a relay
 
-From a moq-kit checkout (needs Rust + [mise](https://mise.jdx.dev)): `mise run relay:run` starts a local moq-lite relay at `http://localhost:4443/anon`; `mise run media:to-fmp4` converts a video to CMAF fMP4 and `mise run stream:file --input file.mp4` loops it into the relay as a broadcast. Use the machine's LAN IP instead of `localhost` from physical devices, and `10.0.2.2` from the Android emulator (the emulator's fixed alias for the host's loopback — its own `localhost` is itself; the iOS simulator shares the host's). The relay URL must include the namespace path (`/anon` locally) — with it wrong or missing, broadcasts simply never appear (relay `NotFound`, `code=13`). The demo apps (`examples/ios/demo/MoQDemo`, `examples/android/demo/MoQDemo`) are the canonical integration references.
+From a moq-kit checkout with Rust and `mise`, run `mise run relay:run` to start the local relay. Use `mise run media:to-fmp4` to prepare a CMAF fMP4 and `mise run stream:file --input file.mp4` to publish it on a loop. The stream task publishes under `/anon` by default. Use `http://localhost:4443/anon` from the iOS simulator, `http://10.0.2.2:4443/anon` from the Android emulator, or the host's LAN IP from a physical device. See `examples/ios/demo/MoQDemo` and `examples/android/demo/MoQDemo` for integrations.
 
 ## References
 

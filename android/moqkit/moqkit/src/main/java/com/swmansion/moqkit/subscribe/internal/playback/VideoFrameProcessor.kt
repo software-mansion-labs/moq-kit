@@ -2,7 +2,7 @@ package com.swmansion.moqkit.subscribe.internal.playback
 
 import android.media.MediaFormat
 import android.util.Log
-import dev.moq.Video
+import dev.moq.media.Video
 
 private const val TAG = "VideoFrameProcessor"
 

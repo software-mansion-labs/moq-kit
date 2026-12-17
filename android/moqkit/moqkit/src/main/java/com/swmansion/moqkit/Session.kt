@@ -12,9 +12,15 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import dev.moq.AnnounceConfig
+import dev.moq.Backoff
+import dev.moq.BandwidthConsumer
+import dev.moq.ClientConfig
+import dev.moq.ClientTls
 import dev.moq.Moq
-import dev.moq.OriginOptions
+import dev.moq.OriginConfig
 import dev.moq.OriginProducer
+import java.time.Duration
 
 /**
  * A connection to one MoQ relay.
@@ -68,6 +74,7 @@ class Session(
     val state: StateFlow<State> = _state.asStateFlow()
 
     private var connection: Moq? = null
+    private var receiveBandwidth: BandwidthConsumer? = null
     private var monitorJob: Job? = null
     private val closeMutex = kotlinx.coroutines.sync.Mutex()
 
@@ -90,20 +97,22 @@ class Session(
         _state.value = State.Connecting
         Log.d(TAG, "Connecting to $url")
         try {
-            val newConsumeOrigin = OriginProducer(OriginOptions())
-            Log.d(TAG, "Consume origin created")
-
-            val newPublishOrigin = OriginProducer(OriginOptions())
-            Log.d(TAG, "Publish origin created")
-
-            val newConnection = Moq.connect(
-                url = url,
-                tlsSystemRoots = true,
-                publish = newPublishOrigin,
-                subscribe = newConsumeOrigin,
-            )
+            val newConnection = OriginProducer(OriginConfig()).use { consumeOrigin ->
+                OriginProducer(OriginConfig()).use { publishOrigin ->
+                    Moq.connect(
+                        url,
+                        ClientConfig(
+                            tls = ClientTls(systemRoots = true),
+                            backoff = Backoff(timeout = Duration.ofSeconds(10)),
+                            publish = publishOrigin,
+                            consume = consumeOrigin,
+                        ),
+                    )
+                }
+            }
             connection = newConnection
             val newSession = newConnection.session
+            receiveBandwidth = newSession.recvBandwidth()
             _state.value = State.Connected
             Log.d(TAG, "Connected successfully")
 
@@ -141,7 +150,7 @@ class Session(
      */
     fun connectionStats(): ConnectionStats? {
         if (_state.value != State.Connected) return null
-        return connection?.session?.stats()?.toConnectionStats()
+        return connection?.session?.stats()?.toConnectionStats(receiveBandwidth?.rate())
     }
 
     /**
@@ -169,9 +178,9 @@ class Session(
             }
 
             val currentConnection = connection ?: error("MoQ connection not available")
-            val originConsumer = currentConnection.session.consumer()
+            val originConsumer = currentConnection.session.consume()
             try {
-                val announced = originConsumer.announced(prefix)
+                val announced = originConsumer.announced(AnnounceConfig(prefix = prefix.trim('/')))
                 var subscriptionRef: BroadcastSubscription? = null
                 val subscription = BroadcastSubscription(
                     prefix = prefix,
@@ -217,12 +226,12 @@ class Session(
         }
         val currentConnection = connection ?: error("MoQ connection not available")
         Log.d(TAG, "Publishing broadcast at '$path'")
-        val broadcast = currentConnection.createBroadcast(path)
+        val route = currentConnection.route(path)
         try {
-            publisher.attachBroadcast(broadcast)
+            publisher.attachRoute(route)
         } catch (t: Throwable) {
             // Unpublish the path we just created; the publisher never owned it.
-            try { broadcast.finish() } catch (_: Exception) {}
+            try { route.close() } catch (_: Exception) {}
             throw t
         }
         activePublishers[path] = publisher
@@ -283,6 +292,8 @@ class Session(
         monitorJob?.cancel()
         monitorJob = null
 
+        receiveBandwidth?.close()
+        receiveBandwidth = null
         try {
             connection?.close()
         } catch (e: Exception) {

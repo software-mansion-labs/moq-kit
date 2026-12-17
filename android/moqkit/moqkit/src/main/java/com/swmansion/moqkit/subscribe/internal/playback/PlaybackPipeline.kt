@@ -1,5 +1,8 @@
 package com.swmansion.moqkit.subscribe.internal.playback
 
+import dev.moq.media.AudioRendition
+import dev.moq.media.VideoRendition
+
 import android.util.Log
 import android.view.Surface
 import com.swmansion.moqkit.subscribe.AudioTrackInfo
@@ -315,6 +318,7 @@ internal class PlaybackPipeline(
     ): Job {
         val audioTrack = broadcastOwner.subscribeMedia(
             MediaTrackRequest(track = audioInfo, targetBuffering = targetBuffering),
+            rendition = AudioRendition(audioInfo.name, audioInfo.rawConfig),
         )
 
         return scope.launch {
@@ -401,6 +405,7 @@ internal class PlaybackPipeline(
         Log.d(TAG, "Subscribing to video track '${videoInfo.name}'")
         val videoMediaTrack = broadcastOwner.subscribeMedia(
             MediaTrackRequest(track = videoInfo, targetBuffering = targetBuffering),
+            rendition = VideoRendition(videoInfo.name, videoInfo.rawConfig),
         )
 
         return scope.launch {

@@ -1,6 +1,6 @@
 package com.swmansion.moqkit.subscribe.internal.playback
 
-import dev.moq.Audio
+import dev.moq.media.Audio
 
 internal object AudioFormatSpecBuilder {
     fun from(config: Audio): AudioFormatSpec? {

@@ -12,7 +12,9 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Test
 import uniffi.moq.MoqContainer
-import dev.moq.MediaFrame as NativeMediaFrame
+import dev.moq.media.MediaFrame as NativeMediaFrame
+import dev.moq.media.Rendition
+import dev.moq.Timestamp
 import java.time.Duration
 
 class MediaSubscriptionRegistryTest {
@@ -138,7 +140,7 @@ class MediaSubscriptionRegistryTest {
     private fun frame(timestampUs: ULong): NativeMediaFrame =
         NativeMediaFrame(
             payload = byteArrayOf(0x01, 0x02, 0x03),
-            timestampUs = timestampUs,
+            timestamp = Timestamp(timestampUs, 1_000_000uL),
             keyframe = true,
         )
 
@@ -167,6 +169,7 @@ private class FakeMediaSubscriptionSource(
         name: String,
         container: MoqContainer,
         maxLatencyMs: ULong,
+        rendition: Rendition?,
     ): MediaConsumerHandle {
         requests += Request(name, container, maxLatencyMs)
         return consumers.removeFirst()

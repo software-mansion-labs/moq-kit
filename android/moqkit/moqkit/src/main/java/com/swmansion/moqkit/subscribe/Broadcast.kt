@@ -7,17 +7,24 @@ import com.swmansion.moqkit.subscribe.internal.playback.PlaybackCodecSupport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
-import dev.moq.Announced
-import dev.moq.Audio
+import dev.moq.AnnounceConsumer
+import dev.moq.AnnounceEventPresent
+import dev.moq.media.Audio
 import dev.moq.BroadcastConsumer
-import dev.moq.Catalog as NativeCatalog
-import dev.moq.CatalogConsumer
+import dev.moq.Delay
+import dev.moq.Order
+import dev.moq.ProtocolKind
+import dev.moq.Range
+import dev.moq.Subscription
+import dev.moq.media.Catalog as NativeCatalog
+import dev.moq.media.CatalogConsumer
+import dev.moq.media.Rendition
 import uniffi.moq.MoqException
 import dev.moq.OriginConsumer
-import dev.moq.Video
+import dev.moq.media.Video
+import java.time.Duration
 
 private const val TAG = "Broadcast"
-private const val REMOTE_NOT_FOUND_MESSAGE = "remote error: code=13"
 
 /**
  * A pair of pixel dimensions used to describe video resolution or display ratio.
@@ -183,7 +190,16 @@ class Broadcast internal constructor(
         return TrackSubscription(
             name = name,
             owner = retainedOwner,
-            subscribe = { retainedOwner.consumer().subscribeTrack(name, null) },
+            subscribe = {
+                val subscription = when (delivery) {
+                    TrackDelivery.Monotonic -> null
+                    TrackDelivery.Arrival -> Subscription(
+                        delay = Delay(min = Duration.ZERO, max = null),
+                        ranges = listOf(Range(order = Order.ASCENDING)),
+                    )
+                }
+                retainedOwner.consumer().subscribeTrack(name, subscription)
+            },
             delivery = delivery,
         )
     }
@@ -222,7 +238,7 @@ class Broadcast internal constructor(
         val broadcast = owner.consumer()
         var catalogConsumer: CatalogConsumer? = null
         try {
-            catalogConsumer = broadcast.subscribeCatalog()
+            catalogConsumer = CatalogConsumer.subscribe(broadcast, Duration.ZERO)
             while (true) {
                 val catalog = catalogConsumer.next() ?: break
                 emit(Catalog(path = path, catalog = catalog, owner = owner))
@@ -277,7 +293,7 @@ class Broadcast internal constructor(
 class BroadcastSubscription internal constructor(
     val prefix: String,
     private var originConsumer: OriginConsumer?,
-    private var announced: Announced?,
+    private var announced: AnnounceConsumer?,
     private val onClosed: () -> Unit,
 ) : AutoCloseable {
     private val lock = Any()
@@ -293,8 +309,10 @@ class BroadcastSubscription internal constructor(
     val broadcasts: Flow<Broadcast> = flow {
         markCollectionStarted()
 
-        val currentAnnounced = synchronized(lock) { announced }
-            ?: throw IllegalStateException("Broadcast subscription for prefix '$prefix' is closed")
+        val (currentAnnounced, currentOrigin) = synchronized(lock) {
+            checkNotNull(announced) to checkNotNull(originConsumer)
+        }
+        val relativeTo = prefix.trim('/')
 
         try {
             while (true) {
@@ -311,13 +329,26 @@ class BroadcastSubscription internal constructor(
                 val path: String
                 val consumer: BroadcastConsumer
                 try {
-                    path = announcement.path()
-                    consumer = announcement.broadcast()
-                } finally {
-                    try {
-                        announcement.close()
-                    } catch (_: Exception) {
+                    if (announcement !is AnnounceEventPresent) continue
+                    val present = announcement.announce
+                    val fullPath = present.prefix.trim('/')
+                    path = when {
+                        relativeTo.isEmpty() -> fullPath
+                        fullPath == relativeTo -> ""
+                        fullPath.startsWith("$relativeTo/") -> fullPath.removePrefix("$relativeTo/")
+                        else -> continue
                     }
+                    consumer = currentOrigin.request(fullPath, present.route.identity)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (isClosed) break
+                    if (e.isCatalogNotFoundError() || (e is MoqException.Protocol && e.details.kind == ProtocolKind.UNROUTABLE)) {
+                        continue
+                    }
+                    throw e
+                } finally {
+                    announcement.destroy()
                 }
 
                 val owner = BroadcastOwner(path = path, consumer = consumer)
@@ -417,10 +448,12 @@ internal class BroadcastOwner(
         request: MediaTrackRequest,
         options: MediaTrackOptions = MediaTrackOptions(),
         onClose: (() -> Unit)? = null,
+        rendition: Rendition? = null,
     ): MediaTrack {
         val media = mediaSubscriptions.subscribeMedia(
             request = request,
             bufferingPolicy = options.bufferingPolicy,
+            rendition = rendition,
         )
         return MediaTrack(media = media, onClose = onClose)
     }
@@ -449,13 +482,8 @@ internal class BroadcastOwner(
 }
 
 internal fun Throwable.isCatalogNotFoundError(): Boolean {
-    if (this !is MoqException.Mux) return false
-
-    return when (message?.trim()) {
-        "moq: $REMOTE_NOT_FOUND_MESSAGE",
-        REMOTE_NOT_FOUND_MESSAGE -> true
-        else -> false
-    }
+    return this is MoqException.NotFound ||
+        (this is MoqException.Protocol && details.kind == ProtocolKind.NOT_FOUND)
 }
 
 private fun Video.toTrackConfig(): VideoTrackConfig = VideoTrackConfig(
