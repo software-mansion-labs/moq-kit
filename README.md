@@ -152,9 +152,9 @@ Add the Swift package and depend on the `MoQKit` product:
 .product(name: "MoQKit", package: "moq-kit")
 ```
 
-The Swift package depends on `https://github.com/moq-dev/moq-swift` from `0.4.5` for its
-Swift abstractions and `moq-swift-ffi` from `0.3.16` (within `0.3.x`) for generated UniFFI
-bindings and the prebuilt XCFramework.
+The Swift package depends on `https://github.com/moq-dev/moq-swift` from `0.22.0` (within
+`0.22.x`) for its Swift abstractions. The wrapper resolves `moq-swift-ffi` for generated
+UniFFI bindings and the prebuilt XCFramework.
 
 The iOS SDK does not add permissions, entitlements, or audio-session configuration for
 you. Camera publishing requires `NSCameraUsageDescription`. Microphone publishing requires

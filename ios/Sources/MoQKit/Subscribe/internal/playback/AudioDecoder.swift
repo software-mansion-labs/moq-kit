@@ -11,7 +11,7 @@ final class AudioDecoder: @unchecked Sendable {
     private let converter: AVAudioConverter
     private let inputFormat: AVAudioFormat
 
-    init(config: Moq.Audio) throws {
+    init(config: Moq.Media.Audio) throws {
         let codec = config.codec.lowercased()
 
         let formatID: AudioFormatID

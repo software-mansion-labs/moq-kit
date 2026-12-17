@@ -5,9 +5,8 @@ import XCTest
 final class ConnectionStatsTests: XCTestCase {
     func testMapsNativeConnectionStats() {
         let native = Moq.ConnectionStats(
-            rttUs: 12_345,
-            sendRateBps: 8_000_000,
-            recvRateBps: 6_000_000,
+            rtt: 0.012345,
+            estimatedSendRateBps: 8_000_000,
             bytesSent: 101,
             bytesReceived: 202,
             bytesLost: 3,
@@ -16,9 +15,9 @@ final class ConnectionStatsTests: XCTestCase {
             packetsLost: 1
         )
 
-        let stats = MoQKit.ConnectionStats(native)
+        let stats = MoQKit.ConnectionStats(native, receiveRateBps: 6_000_000)
 
-        XCTAssertEqual(stats.roundTripTime, Duration.microseconds(12_345))
+        XCTAssertEqual(stats.roundTripTime, .seconds(0.012345))
         XCTAssertEqual(stats.estimatedSendRateBps, 8_000_000)
         XCTAssertEqual(stats.estimatedReceiveRateBps, 6_000_000)
         XCTAssertEqual(stats.bytesSent, 101)
@@ -31,9 +30,8 @@ final class ConnectionStatsTests: XCTestCase {
 
     func testPreservesUnavailableNativeMetrics() {
         let native = Moq.ConnectionStats(
-            rttUs: nil,
-            sendRateBps: nil,
-            recvRateBps: nil,
+            rtt: nil,
+            estimatedSendRateBps: nil,
             bytesSent: nil,
             bytesReceived: nil,
             bytesLost: nil,
@@ -42,7 +40,7 @@ final class ConnectionStatsTests: XCTestCase {
             packetsLost: nil
         )
 
-        let stats = MoQKit.ConnectionStats(native)
+        let stats = MoQKit.ConnectionStats(native, receiveRateBps: nil)
 
         XCTAssertNil(stats.roundTripTime)
         XCTAssertNil(stats.estimatedSendRateBps)
@@ -55,11 +53,10 @@ final class ConnectionStatsTests: XCTestCase {
         XCTAssertNil(stats.packetsLost)
     }
 
-    func testMapsRoundTripTimeWithoutOverflowingMicroseconds() {
+    func testPreservesZeroRoundTripTimeAndReceiveRate() {
         let native = Moq.ConnectionStats(
-            rttUs: UInt64.max,
-            sendRateBps: nil,
-            recvRateBps: nil,
+            rtt: 0,
+            estimatedSendRateBps: nil,
             bytesSent: nil,
             bytesReceived: nil,
             bytesLost: nil,
@@ -68,12 +65,8 @@ final class ConnectionStatsTests: XCTestCase {
             packetsLost: nil
         )
 
-        let stats = MoQKit.ConnectionStats(native)
-        let expected = Duration(
-            secondsComponent: 18_446_744_073_709,
-            attosecondsComponent: 551_615_000_000_000_000
-        )
-
-        XCTAssertEqual(stats.roundTripTime, expected)
+        let stats = MoQKit.ConnectionStats(native, receiveRateBps: 0)
+        XCTAssertEqual(stats.roundTripTime, .zero)
+        XCTAssertEqual(stats.estimatedReceiveRateBps, 0)
     }
 }

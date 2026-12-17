@@ -90,7 +90,9 @@ internal enum CodecSupport {
         return .supported
     }
 
-    static func videoPlayback(_ config: Moq.Video) -> CodecSupportResult {
+    static func videoPlayback(_ config: Moq.Media.Video) -> CodecSupportResult {
+        guard config.enabled else { return .unsupported("Video rendition is disabled") }
+        guard config.container != .unknown else { return .unsupported("Unsupported video container") }
         let codec = config.codec.lowercased()
         if codec.hasPrefix("avc") {
             return .supported
@@ -103,7 +105,9 @@ internal enum CodecSupport {
         }
     }
 
-    static func audioPlayback(_ config: Moq.Audio) -> CodecSupportResult {
+    static func audioPlayback(_ config: Moq.Media.Audio) -> CodecSupportResult {
+        guard config.enabled else { return .unsupported("Audio rendition is disabled") }
+        guard config.container != .unknown else { return .unsupported("Unsupported audio container") }
         do {
             _ = try AudioDecoder(config: config)
             return .supported

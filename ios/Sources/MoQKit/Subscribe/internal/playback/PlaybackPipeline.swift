@@ -710,7 +710,7 @@ extension PlaybackPipeline {
         trackName: String,
         subscription: MediaTrack,
         renderer: AudioRenderer,
-        config: Moq.Audio,
+        config: Moq.Media.Audio,
         frameObserver: any MediaFrameObserver,
         tracker: PlaybackStatsTracker,
         timeline: TrackTimeline,

@@ -1,5 +1,6 @@
 import CoreMedia
 import Foundation
+import Moq
 
 /// Common interface for codec-specific audio encoders.
 protocol AudioEncoding {
@@ -94,10 +95,10 @@ public struct AudioEncoderConfig: Sendable, Codable {
         self.bitrate = bitrate
     }
 
-    var format: String {
+    var format: Moq.Media.AudioFormat {
         switch codec {
-        case .aac: return "aac"
-        case .opus: return "opus"
+        case .aac: return .aac()
+        case .opus: return .opus()
         }
     }
 }

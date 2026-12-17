@@ -136,20 +136,19 @@ Android local FFI testing uses Maven local plus an intentionally uncommitted
 - Before committing, restore any `settings.gradle.kts` files changed only for local FFI
   testing.
 - `mise run android:ffi-local --clean` removes the local staged artifacts from
-  `vendor/moq`. Remove the temporary Maven local repository edits separately.
+  `vendor/moq`; remove the temporary Maven local repository edits separately.
 
 ### iOS local moq-ffi
 
-iOS local FFI testing requires an intentionally uncommitted `Package.swift` edit. SwiftPM
-and Xcode do not have a repo-local Gradle-style property that can swap the dependency
-without changing the manifest.
+iOS local FFI testing requires an intentionally uncommitted `Package.swift` edit. Use an
+upstream checkout with a Swift wrapper compatible with the SDK's `moq-swift` requirement.
 
 1. Run `mise run ios:ffi-local` to build `vendor/moq/swift/MoqFFI.xcframework` and
    `vendor/moq/swift/Sources/MoqFFI/Generated.swift`.
 2. Temporarily change `Package.swift` locally, replacing the published dependency:
 
    ```swift
-   .package(url: "https://github.com/moq-dev/moq-swift", from: "0.4.5")
+   .package(url: "https://github.com/moq-dev/moq-swift", .upToNextMinor(from: "0.22.0"))
    ```
 
    with:

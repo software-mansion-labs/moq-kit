@@ -25,6 +25,10 @@ for try await object in track.objects {        // TrackObject: payload, groupSeq
 // track.close() when done (also closes on deinit and stream termination)
 ```
 
+`groupSequence` carries the group's start key. For tracks published by `DataTrackEmitter`,
+that key is the object's timestamp in microseconds on the publisher clock. `.arrival`
+reads groups as they become available and drains already buffered groups oldest first.
+
 ## MediaTrack — raw compressed frames
 
 Bypass the player and receive encoded media frames (e.g. to feed your own decoder or remux):
@@ -37,7 +41,9 @@ let media = try broadcast.subscribeMedia(
 for try await frame in media.frames { … }      // MediaFrame: payload, timestampUs, keyframe
 ```
 
-Containers: `.legacy`, `.cmaf(initializationData:)`, `.loc`. Buffering policy: `.unbounded` or `.bufferingNewest(limit)`. Watch `media.state` (`.idle/.active/.closed/.error(String)`); `close()` when done.
+Supported containers are `.legacy`, `.cmaf(initializationData:)`, `.loc`, `.raw`, and `.cts`.
+Buffering policy is `.unbounded` or `.bufferingNewest(limit)`. Watch `media.state`
+(`.idle/.active/.closed/.error(String)`) and call `close()` when done.
 
 ## AudioDataStream — decoded PCM
 

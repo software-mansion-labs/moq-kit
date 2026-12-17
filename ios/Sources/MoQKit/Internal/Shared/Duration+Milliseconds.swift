@@ -28,13 +28,6 @@ extension Duration {
             + Double(components.attoseconds) / 1_000_000_000_000_000.0
     }
 
-    var millisecondsUInt64Clamped: UInt64 {
-        let milliseconds = milliseconds
-        guard milliseconds.isFinite, milliseconds > 0 else { return 0 }
-        guard milliseconds < Double(UInt64.max) else { return UInt64.max }
-        return UInt64(milliseconds.rounded())
-    }
-
     var microsecondsUInt64Clamped: UInt64 {
         let components = components
         let seconds = UInt64(clamping: components.seconds)
