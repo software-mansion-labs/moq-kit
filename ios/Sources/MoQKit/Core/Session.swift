@@ -110,6 +110,7 @@ public actor Session {
     private var consumeOrigin: Moq.OriginProducer?
     private var publishOrigin: Moq.OriginProducer?
     private var moqSession: Moq.Session?
+    private var receiveBandwidth: Moq.BandwidthConsumer?
 
     // Per-path publish state
     private var activePublishers: [String: Publisher] = [:]
@@ -158,15 +159,15 @@ public actor Session {
             let publishOrigin = Moq.OriginProducer()
             self.publishOrigin = publishOrigin
 
-            let client = Moq.Client()
-            client.setTlsSystemRoots(true)
-            client.setConsume(consumeOrigin)
-            client.setPublish(publishOrigin)
+            let client = try Moq.Client(
+                tls: Moq.ClientTls(systemRoots: true), once: true,
+                publish: publishOrigin, consume: consumeOrigin)
             self.client = client
 
             // 2. Connect session
             let session = try await client.connect(to: url)
             self.moqSession = session
+            receiveBandwidth = session.recvBandwidth()
 
             // 3. Connection established
             transition(to: .connected)
@@ -176,6 +177,7 @@ public actor Session {
                 do {
                     try await session.closed()
                 } catch {
+                    guard !Task.isCancelled else { return }
                     guard let self else { return }
                     await self.handleSessionEnded(error: error)
                     return
@@ -211,7 +213,7 @@ public actor Session {
     /// still be `nil` when the transport cannot report them or has not produced an estimate.
     public func connectionStats() -> ConnectionStats? {
         guard currentState == .connected, let moqSession else { return nil }
-        return ConnectionStats(moqSession.stats())
+        return ConnectionStats(moqSession.stats(), receiveRateBps: receiveBandwidth?.rate())
     }
 
     /// Starts watching for broadcast announcements on the relay.
@@ -243,10 +245,12 @@ public actor Session {
         KitLogger.session.debug("Subscribing to announcements with prefix: \(prefix)")
 
         let consumer = consumeOrigin.consume()
-        let announced = try consumer.announced(prefix: prefix)
+        let announced = try consumer.announced(
+            prefix: prefix.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
         let subscription = BroadcastSubscription(
             prefix: prefix,
             session: self,
+            consumer: consumer,
             announced: announced
         )
         activeSubscriptions[prefix] = subscription
@@ -271,12 +275,11 @@ public actor Session {
             throw SessionError.invalidConfiguration("Publish origin not available")
         }
         KitLogger.publish.debug("Publishing broadcast at path: \(path)")
-        let broadcast = try publishOrigin.createBroadcast(path: path)
+        let route = try publishOrigin.route(path: path, hidden: true)
         do {
-            try publisher.attachBroadcast(broadcast)
+            try publisher.attachRoute(route)
         } catch {
-            // Unpublish the path we just created; the publisher never owned it.
-            try? broadcast.finish()
+            try? route.broadcast.close()
             throw error
         }
         activePublishers[path] = publisher
@@ -321,7 +324,8 @@ public actor Session {
         }
         activePublishers.removeAll()
 
-        moqSession?.shutdown()
+        receiveBandwidth?.cancel()
+        moqSession?.cancel(code: 0)
         client?.cancel()
         stateContinuation.finish()
     }
@@ -372,7 +376,9 @@ public actor Session {
         activePublishers.removeAll()
         for publisher in publishers { await publisher.stop() }
 
-        moqSession?.shutdown()
+        receiveBandwidth?.cancel()
+        receiveBandwidth = nil
+        moqSession?.cancel(code: 0)
         moqSession = nil
 
         client?.cancel()

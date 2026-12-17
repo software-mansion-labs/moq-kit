@@ -5,13 +5,15 @@ import XCTest
 
 final class MicrophoneCaptureTests: XCTestCase {
     func testPublisherWaitsForCaptureAndRepublishesAudioAfterRestart() async throws {
-        let broadcast = try Moq.BroadcastProducer()
-        let catalog = try await broadcast.consume().subscribeCatalog()
-        defer { catalog.cancel(); try? broadcast.finish() }
+        let origin = Moq.OriginProducer()
+        let route = try origin.route(path: "microphone", hidden: true)
+        let broadcast = route.broadcast
+        let catalog = try await Moq.Media.CatalogConsumer.subscribe(broadcast: broadcast.consume())
+        defer { catalog.cancel(); try? broadcast.close() }
         let publisher = try Publisher()
         let microphone = MicrophoneCapture()
         let track = try publisher.addAudioTrack(source: microphone)
-        try publisher.attachBroadcast(broadcast)
+        try publisher.attachRoute(route)
         try await publisher.start()
         defer { PublishControl.sync { publisher.stopOwned() } }
         XCTAssertEqual(track.currentState, .idle)
@@ -67,8 +69,9 @@ final class MicrophoneCaptureTests: XCTestCase {
 
     func testStoppedSourcesCanBeAttachedBeforeTheyAreStarted() async throws {
         let publisher = try Publisher()
-        let broadcast = try Moq.BroadcastProducer()
-        try publisher.attachBroadcast(broadcast)
+        let origin = Moq.OriginProducer()
+        let route = try origin.route(path: "capture", hidden: true)
+        try publisher.attachRoute(route)
         let camera = CameraCapture()
         let microphone = MicrophoneCapture()
         let video = try publisher.addVideoTrack(source: camera)
@@ -119,7 +122,7 @@ final class MicrophoneCaptureTests: XCTestCase {
         do { try await camera.start(); XCTFail("Closed capture restarted") } catch {}
     }
 
-    private func nextCatalog(_ consumer: Moq.CatalogConsumer) async throws -> Moq.Catalog {
+    private func nextCatalog(_ consumer: Moq.Media.CatalogConsumer) async throws -> Moq.Media.Catalog {
         let timeout = Task {
             try await Task.sleep(nanoseconds: 3_000_000_000)
             consumer.cancel()

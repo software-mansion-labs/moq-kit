@@ -24,10 +24,10 @@ public struct ConnectionStats: Sendable, Equatable {
     /// Total datagrams the transport detected as lost.
     public let packetsLost: UInt64?
 
-    init(_ stats: Moq.ConnectionStats) {
-        roundTripTime = stats.rttUs.map(Self.durationFromMicroseconds)
-        estimatedSendRateBps = stats.sendRateBps
-        estimatedReceiveRateBps = stats.recvRateBps
+    init(_ stats: Moq.ConnectionStats, receiveRateBps: UInt64?) {
+        roundTripTime = stats.rtt.map { .seconds($0) }
+        estimatedSendRateBps = stats.estimatedSendRateBps
+        estimatedReceiveRateBps = receiveRateBps
         bytesSent = stats.bytesSent
         bytesReceived = stats.bytesReceived
         bytesLost = stats.bytesLost
@@ -36,12 +36,4 @@ public struct ConnectionStats: Sendable, Equatable {
         packetsLost = stats.packetsLost
     }
 
-    private static func durationFromMicroseconds(_ microseconds: UInt64) -> Duration {
-        let seconds = microseconds / 1_000_000
-        let remainingMicroseconds = microseconds % 1_000_000
-        return Duration(
-            secondsComponent: Int64(seconds),
-            attosecondsComponent: Int64(remainingMicroseconds) * 1_000_000_000_000
-        )
-    }
 }

@@ -67,7 +67,7 @@ final class VideoRendererTrack: @unchecked Sendable {
     init(
         trackName: String,
         epoch: TrackEpoch,
-        config: Moq.Video,
+        config: Moq.Media.Video,
         targetBuffering: Duration
     ) throws {
         self.trackName = trackName

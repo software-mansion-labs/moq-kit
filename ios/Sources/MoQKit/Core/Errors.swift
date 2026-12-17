@@ -43,36 +43,7 @@ extension SessionError: LocalizedError, CustomStringConvertible {
 
 extension MoqError {
     var moqKitMessage: String {
-        let message: String
-        switch self {
-        case .Protocol(message: let value),
-             .Media(message: let value),
-             .Mux(message: let value),
-             .Json(message: let value),
-             .JsonTrack(message: let value),
-             .Audio(message: let value),
-             .Video(message: let value),
-             .Url(message: let value),
-             .TimeOverflow(message: let value),
-             .LogLevel(message: let value),
-             .Task(message: let value),
-             .Cancelled(message: let value),
-             .Closed(message: let value),
-             .Connect(message: let value),
-             .Bind(message: let value),
-             .Reject(message: let value),
-             .AlreadyResponded(message: let value),
-             .Codec(message: let value),
-             .Unauthorized(message: let value),
-             .Forbidden(message: let value),
-             .NotFound(message: let value),
-             .Unsupported(message: let value),
-             .InvalidRoute(message: let value),
-             .Log(message: let value):
-            message = value
-        }
-
-        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = description.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? String(reflecting: self) : trimmed
     }
 }

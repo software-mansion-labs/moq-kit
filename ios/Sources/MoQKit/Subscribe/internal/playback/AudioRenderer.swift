@@ -37,7 +37,7 @@ final class AudioRenderer: @unchecked Sendable {
     private var volume: Float
 
     init(
-        config: Moq.Audio,
+        config: Moq.Media.Audio,
         clock: AudioDrivenClock,
         timeline: TrackTimeline,
         targetLatency: Duration,

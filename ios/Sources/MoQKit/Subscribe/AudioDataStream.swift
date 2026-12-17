@@ -76,19 +76,18 @@ public struct AudioTrackRequest: Sendable, Equatable {
     init(track: AudioTrackInfo, targetBuffering: Duration) {
         let raw = track.rawConfig
         self.init(
-            name: track.name,
-            container: MediaContainer(raw.container),
+            media: MediaTrackRequest(track: track, targetBuffering: targetBuffering),
             codec: raw.codec,
             codecDescription: raw.description,
             sampleRate: raw.sampleRate,
             channelCount: raw.channelCount,
-            bitrate: raw.bitrate,
-            targetBuffering: targetBuffering
+            bitrate: raw.bitrate
         )
     }
 
-    var rawConfig: Moq.Audio {
-        Moq.Audio(
+    var rawConfig: Moq.Media.Audio {
+        if case .audio(_, let config) = media.rendition { return config }
+        return Moq.Media.Audio(
             codec: codec,
             description: codecDescription,
             sampleRate: sampleRate,
@@ -224,7 +223,10 @@ public final class AudioDataStream: @unchecked Sendable {
             requestedFormat: format
         )
         let mediaTrack = try mediaSource.subscribeMedia(
-            track.media,
+            MediaTrackRequest(
+                name: track.media.name, container: track.media.container,
+                targetBuffering: track.media.targetBuffering,
+                rendition: .audio(id: track.media.name, config: track.rawConfig)),
             options: MediaTrackOptions(
                 bufferingPolicy: .bufferingNewest(Self.bufferedAudioDataLimit)
             )

@@ -1,19 +1,19 @@
 import Foundation
 import Moq
 
-extension Moq.Video {
+extension Moq.Media.Video {
     var moqKitDebugDescription: String {
         "codec=\(codec), width=\(coded?.width ?? 0), height=\(coded?.height ?? 0)"
     }
 }
 
-extension Moq.Audio {
+extension Moq.Media.Audio {
     var moqKitDebugDescription: String {
         "codec=\(codec), sampleRate=\(sampleRate), channels=\(channelCount)"
     }
 }
 
-extension Moq.Container {
+extension Moq.Media.Container {
     var moqKitDescription: String {
         switch self {
         case .legacy:
@@ -22,6 +22,12 @@ extension Moq.Container {
             return "cmaf{initBytes=\(initData.count)}"
         case .loc:
             return "loc"
+        case .raw:
+            return "raw"
+        case .cts:
+            return "cts"
+        case .unknown:
+            return "unknown"
         }
     }
 }
