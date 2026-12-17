@@ -554,6 +554,8 @@ mise task stream:obs
 
 `stream:file` expects a CMAF fragmented MP4 input. Prepare local media with
 `media:to-fmp4` first, then run `relay:run` and publish the file with `stream:file`.
+The stream task defaults to `http://localhost:4443/anon`. Connect to that URL from the iOS
+simulator or to `http://10.0.2.2:4443/anon` from the Android emulator.
 
 Run the demos with:
 
