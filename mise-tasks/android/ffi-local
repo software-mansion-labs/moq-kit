@@ -9,7 +9,6 @@ KT_DIR="$VENDOR_DIR/kt"
 OUTPUT_DIR="$VENDOR_DIR/dist/android-local"
 TARGET="aarch64-linux-android"
 ABI="arm64-v8a"
-GRADLE_WRAPPER="$ROOT_DIR/examples/android/demo/MoQDemo/gradlew"
 CLEAN="${usage_clean:-false}"
 
 if [[ "$CLEAN" == true ]]; then
@@ -42,49 +41,6 @@ command -v cargo-ndk >/dev/null || {
   exit 1
 }
 
-command -v python3 >/dev/null || {
-  echo "android:ffi-local requires python3 on PATH" >&2
-  exit 1
-}
-
-[[ -x "$GRADLE_WRAPPER" ]] || {
-  echo "android:ffi-local requires $GRADLE_WRAPPER" >&2
-  exit 1
-}
-
-install_rustls_platform_verifier() {
-  local manifest_path maven_dir maven_local
-
-  manifest_path=$(
-    cargo metadata \
-      --format-version 1 \
-      --filter-platform "$TARGET" \
-      --manifest-path "$VENDOR_DIR/Cargo.toml" |
-      python3 -c '
-import json
-import sys
-
-metadata = json.load(sys.stdin)
-for package in metadata["packages"]:
-    if package["name"] == "rustls-platform-verifier-android":
-        print(package["manifest_path"])
-        break
-else:
-    raise SystemExit("rustls-platform-verifier-android not found in cargo metadata")
-'
-  )
-
-  maven_dir="$(dirname "$manifest_path")/maven"
-  [[ -d "$maven_dir/rustls" ]] || {
-    echo "rustls-platform-verifier Android Maven repo not found at $maven_dir" >&2
-    exit 1
-  }
-
-  maven_local="${HOME}/.m2/repository"
-  mkdir -p "$maven_local"
-  cp -R "$maven_dir/rustls" "$maven_local/"
-}
-
 echo "==> Ensuring Rust target $TARGET is installed..."
 rustup target add "$TARGET"
 
@@ -94,9 +50,6 @@ cd "$VENDOR_DIR"
 
 echo "==> Building moq-ffi $TARGET library..."
 ./rs/moq-ffi/build.sh --target "$TARGET" --version "$VERSION" --output "$OUTPUT_DIR"
-
-echo "==> Installing rustls-platform-verifier Android support AAR to Maven local..."
-install_rustls_platform_verifier
 
 echo "==> Staging Kotlin bindings and $ABI JNI library..."
 rm -rf \
@@ -117,11 +70,11 @@ cp \
   "$KT_DIR/moq-ffi/src/jvmAndAndroidMain/kotlin/uniffi/moq/moq.kt"
 
 echo "==> Publishing dev.moq:moq-ffi:$VERSION to Maven local..."
-"$GRADLE_WRAPPER" \
+# The upstream Android Gradle plugin requires Gradle 9.6 or newer.
+mise exec gradle@9.6.1 -- gradle \
   -p "$KT_DIR" \
   -Pandroid.enabled=true \
   -Pmoqffi.version="$VERSION" \
-  -Pmoqffi.skipSigning=true \
   :moq-ffi:publishToMavenLocal
 
 echo ""
