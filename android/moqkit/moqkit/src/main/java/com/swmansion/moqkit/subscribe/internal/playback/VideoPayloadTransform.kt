@@ -1,7 +1,7 @@
 package com.swmansion.moqkit.subscribe.internal.playback
 
 import com.swmansion.moqkit.subscribe.internal.codec.prefixLengthToAnnexB
-import dev.moq.Video
+import dev.moq.media.Video
 
 internal fun interface VideoPayloadTransform {
     fun apply(payload: ByteArray): ByteArray

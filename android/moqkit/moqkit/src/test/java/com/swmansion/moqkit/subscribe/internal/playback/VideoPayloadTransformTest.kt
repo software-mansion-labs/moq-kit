@@ -5,8 +5,8 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import uniffi.moq.MoqContainer
-import dev.moq.Dimensions
-import dev.moq.Video
+import dev.moq.media.Dimensions
+import dev.moq.media.Video
 
 class VideoPayloadTransformTest {
     @Test

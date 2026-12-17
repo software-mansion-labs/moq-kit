@@ -4,9 +4,11 @@ import com.swmansion.moqkit.publish.source.PublishControl
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import com.swmansion.moqkit.UnsupportedCodecException
+import com.swmansion.moqkit.publish.encoder.AudioCodec
 import com.swmansion.moqkit.publish.encoder.AudioEncoder
 import com.swmansion.moqkit.publish.encoder.AudioEncoderConfig
 import com.swmansion.moqkit.publish.encoder.VideoEncoder
+import com.swmansion.moqkit.publish.encoder.VideoCodec
 import com.swmansion.moqkit.publish.encoder.VideoEncoderConfig
 import com.swmansion.moqkit.publish.source.AudioFrameSource
 import com.swmansion.moqkit.publish.source.CaptureLifecycle
@@ -20,7 +22,16 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import dev.moq.BroadcastProducer
+import dev.moq.Route
+import dev.moq.TrackInfo
 import dev.moq.TrackProducer
+import dev.moq.media.AudioFormat
+import dev.moq.media.AudioInit
+import dev.moq.media.Named
+import dev.moq.media.TrackProducer as MediaTrackProducer
+import dev.moq.media.VideoFormat
+import dev.moq.media.VideoInit
+import java.time.Duration
 
 /**
  * Collects tracks and publishes them as one broadcast.
@@ -56,12 +67,14 @@ class Publisher {
     // Created by Session.publish() at the broadcast path; tracks cannot start without it.
     internal var broadcast: BroadcastProducer? = null
         private set
+    private var route: Route? = null
     internal val clock = Clock()
 
     @Synchronized
-    internal fun attachBroadcast(broadcast: BroadcastProducer) {
+    internal fun attachRoute(route: Route) {
         check(_state.value == PublisherState.Idle && this.broadcast == null) { "Publisher is already registered with a session" }
-        this.broadcast = broadcast
+        broadcast = route.broadcast()
+        this.route = route
     }
 
     // Descriptors registered before start()
@@ -205,9 +218,11 @@ class Publisher {
         audioDescriptors.forEach { it.track.stopOwned() }
         dataDescriptors.forEach { it.track.stopOwned() }
         activeDataTracks.clear()
-        try { broadcast?.finish() } catch (_: Exception) {}
+        try { broadcast?.end() } catch (_: Exception) {}
         broadcast?.close()
         broadcast = null
+        route?.close()
+        route = null
         clock.reset()
         _state.value = PublisherState.Stopped
     }
@@ -237,11 +252,14 @@ class Publisher {
         else -> null
     }
 
-    private fun mediaOutput(track: PublishedMediaTrack, broadcast: BroadcastProducer, format: String): MediaTrackOutput {
+    private fun mediaOutput(
+        track: PublishedMediaTrack,
+        createProducer: (ByteArray) -> MediaTrackProducer,
+    ): MediaTrackOutput {
         val id = Any()
         track.outputID = id
         return MediaTrackOutput(
-            broadcast, format,
+            createProducer,
             onActive = {
                 PublishControl.post {
                     if (track.outputID === id) {
@@ -263,7 +281,13 @@ class Publisher {
             start = {
                 desc.config.unsupportedReason?.let { throw UnsupportedCodecException(it) }
                 val encoder = VideoEncoder(desc.config)
-                val output = mediaOutput(track, broadcast, desc.config.format)
+                val output = mediaOutput(track) { initData ->
+                    val format = when (desc.config.codec) {
+                        VideoCodec.H264 -> VideoFormat.h264()
+                        VideoCodec.H265 -> VideoFormat.h265()
+                    }
+                    format.use { MediaTrackProducer.video(broadcast, Named(null), VideoInit(it, initData)) }
+                }
                 track.transition(PublishedTrackState.Starting)
                 try {
                     encoder.start(onError = output::fail) { frame ->
@@ -299,7 +323,13 @@ class Publisher {
             start = {
                 desc.config.unsupportedReason?.let { throw UnsupportedCodecException(it) }
                 val encoder = AudioEncoder(desc.config)
-                val output = mediaOutput(track, broadcast, desc.config.format)
+                val output = mediaOutput(track) { initData ->
+                    val format = when (desc.config.codec) {
+                        AudioCodec.AAC -> AudioFormat.aac()
+                        AudioCodec.OPUS -> AudioFormat.opus()
+                    }
+                    format.use { MediaTrackProducer.audio(broadcast, Named(null), AudioInit(it, initData)) }
+                }
                 track.transition(PublishedTrackState.Starting)
                 try {
                     encoder.start(desc.source, onError = output::fail) { frame ->
@@ -332,7 +362,7 @@ class Publisher {
     // MARK: - Data
 
     private fun startDataTrack(desc: DataTrackDescriptor, broadcast: BroadcastProducer) {
-        val producer = broadcast.publishTrack(desc.track.name, null)
+        val producer = broadcast.publishTrack(desc.track.name, TrackInfo(maxAge = Duration.ofSeconds(5), timescale = 1_000_000uL))
         val active = ActiveDataTrack(desc.emitter, producer)
         desc.emitter.attach(producer, clock)
 

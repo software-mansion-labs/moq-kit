@@ -1,6 +1,6 @@
 package com.swmansion.moqkit.subscribe.internal.playback
 
-import dev.moq.Video
+import dev.moq.media.Video
 
 internal object VideoFormatSpecBuilder {
     fun fromDescription(config: Video): VideoFormatSpec? {

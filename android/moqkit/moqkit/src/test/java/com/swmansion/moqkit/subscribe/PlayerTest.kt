@@ -9,10 +9,10 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.moq.MoqContainer
-import dev.moq.Audio
+import dev.moq.media.Audio
 import dev.moq.BroadcastConsumer
-import dev.moq.Dimensions
-import dev.moq.Video
+import dev.moq.media.Dimensions
+import dev.moq.media.Video
 import uniffi.moq.NoHandle
 
 class PlayerTest {

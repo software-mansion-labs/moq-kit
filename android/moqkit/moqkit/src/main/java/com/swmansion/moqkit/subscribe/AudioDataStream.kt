@@ -13,7 +13,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.launch
-import dev.moq.Audio
+import dev.moq.media.Audio
+import dev.moq.media.AudioRendition
 import java.time.Duration
 
 /**
@@ -49,6 +50,7 @@ class AudioTrackRequest(
     val bitrate: ULong? = null,
 ) {
     val codecDescription: ByteArray? = codecDescription?.copyOf()
+    private var catalogConfig: Audio? = null
 
     constructor(
         name: String,
@@ -81,10 +83,12 @@ class AudioTrackRequest(
         channelCount = track.rawConfig.channelCount,
         bitrate = track.rawConfig.bitrate,
         targetBuffering = targetBuffering,
-    )
+    ) {
+        catalogConfig = track.rawConfig
+    }
 
     internal val rawConfig: Audio
-        get() = Audio(
+        get() = catalogConfig ?: Audio(
             codec = codec,
             description = codecDescription?.copyOf(),
             sampleRate = sampleRate,
@@ -210,6 +214,7 @@ class AudioDataStream private constructor(
                 options = MediaTrackOptions(
                     bufferingPolicy = MediaTrackBufferingPolicy.BufferingNewest(bufferedAudioDataLimit),
                 ),
+                rendition = AudioRendition(track.media.name, track.rawConfig),
             )
         } catch (t: Throwable) {
             if (retainOwner) {

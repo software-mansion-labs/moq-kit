@@ -23,7 +23,12 @@ track.objects.collect { obj -> decode(obj.payload) }   // cold Flow, SINGLE coll
 // close() the track (and the broadcast) in a finally block
 ```
 
-`TrackObject`: `payload: ByteArray`, `groupSequence: ULong`, `objectIndex: ULong`.
+`TrackObject` exposes the `payload: ByteArray`, the `groupSequence: ULong` group start, and the
+`objectIndex: ULong` within the group. The start is in the track's timescale for timed tracks and
+is the group key for untimed tracks.
+
+`MediaContainer.Raw` and `MediaContainer.Cts` use transport timestamps. Every hop must
+carry timed MoQ tracks for these media containers.
 
 ## MediaTrack — raw compressed frames
 
