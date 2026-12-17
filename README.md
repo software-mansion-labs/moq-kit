@@ -165,12 +165,15 @@ host app and the extension.
 
 ### Android
 
-Add Maven Central and the Android artifact:
+Add Maven Central for MoQKit and the upstream MoQ repository for its Android dependencies:
 
 ```kotlin
 repositories {
     google()
     mavenCentral()
+    maven("https://maven.moq.dev") {
+        content { includeGroup("dev.moq") }
+    }
 }
 
 dependencies {
@@ -178,9 +181,9 @@ dependencies {
 }
 ```
 
-The Android SDK includes Kotlin APIs backed by the upstream `dev.moq:moq` Maven package,
-using its idiomatic Kotlin facade and aliases. That package resolves `dev.moq:moq-ffi`
-transitively for the generated UniFFI bindings and JNI libraries.
+The Android SDK uses the upstream `dev.moq:moq` Kotlin facade. That package resolves
+`dev.moq:moq-ffi` transitively for the generated UniFFI bindings and JNI libraries.
+Builds using the 0.22 MoQ dependencies need a Kotlin 2.4-compatible Android toolchain.
 
 Android apps must declare the permissions they use. Typical integrations need `INTERNET`.
 Camera publishing needs `CAMERA`, microphone publishing needs `RECORD_AUDIO`, and screen
@@ -551,6 +554,8 @@ mise task stream:obs
 
 `stream:file` expects a CMAF fragmented MP4 input. Prepare local media with
 `media:to-fmp4` first, then run `relay:run` and publish the file with `stream:file`.
+The stream task defaults to `http://localhost:4443/anon`. Connect to that URL from the iOS
+simulator or to `http://10.0.2.2:4443/anon` from the Android emulator.
 
 Run the demos with:
 
