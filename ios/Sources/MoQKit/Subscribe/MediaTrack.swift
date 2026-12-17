@@ -15,8 +15,14 @@ public enum MediaContainer: Sendable, Equatable, Hashable {
     case cmaf(initializationData: Data)
     /// LOC media container.
     case loc
+    /// Raw codec payload with a transport timestamp.
+    case raw
+    /// Codec payload with a composition-time offset.
+    case cts
+    /// A container unsupported by this SDK version.
+    case unknown
 
-    init(_ raw: Moq.Container) {
+    init(_ raw: Moq.Media.Container) {
         switch raw {
         case .legacy:
             self = .legacy
@@ -24,10 +30,16 @@ public enum MediaContainer: Sendable, Equatable, Hashable {
             self = .cmaf(initializationData: initializationData)
         case .loc:
             self = .loc
+        case .raw:
+            self = .raw
+        case .cts:
+            self = .cts
+        case .unknown:
+            self = .unknown
         }
     }
 
-    var rawContainer: Moq.Container {
+    var rawContainer: Moq.Media.Container {
         switch self {
         case .legacy:
             return .legacy
@@ -35,6 +47,12 @@ public enum MediaContainer: Sendable, Equatable, Hashable {
             return .cmaf(init: initializationData)
         case .loc:
             return .loc
+        case .raw:
+            return .raw
+        case .cts:
+            return .cts
+        case .unknown:
+            return .unknown
         }
     }
 }
@@ -54,21 +72,29 @@ public struct MediaTrackRequest: Sendable, Equatable {
     /// Target live buffering depth for the upstream media subscription.
     public let targetBuffering: Duration
 
+    let rendition: Moq.Media.Rendition?
+
     public init(
         name: String,
         container: MediaContainer,
         targetBuffering: Duration = .milliseconds(100)
     ) {
+        self.init(name: name, container: container, targetBuffering: targetBuffering, rendition: nil)
+    }
+
+    init(name: String, container: MediaContainer, targetBuffering: Duration, rendition: Moq.Media.Rendition?) {
         self.name = name
         self.container = container
         self.targetBuffering = targetBuffering
+        self.rendition = rendition
     }
 
     init(track: AudioTrackInfo, targetBuffering: Duration) {
         self.init(
             name: track.name,
             container: MediaContainer(track.rawConfig.container),
-            targetBuffering: targetBuffering
+            targetBuffering: targetBuffering,
+            rendition: .audio(id: track.name, config: track.rawConfig)
         )
     }
 
@@ -76,7 +102,8 @@ public struct MediaTrackRequest: Sendable, Equatable {
         self.init(
             name: track.name,
             container: MediaContainer(track.rawConfig.container),
-            targetBuffering: targetBuffering
+            targetBuffering: targetBuffering,
+            rendition: .video(id: track.name, config: track.rawConfig)
         )
     }
 }
@@ -96,9 +123,9 @@ public struct MediaFrame: Sendable {
     /// without prior frames.
     public let keyframe: Bool
 
-    init(_ raw: Moq.MediaFrame) {
+    init(_ raw: Moq.Media.MediaFrame) throws {
         self.payload = raw.payload
-        self.timestampUs = raw.timestampUs
+        self.timestampUs = try raw.timestamp.duration.microsecondsUInt64Clamped
         self.keyframe = raw.keyframe
     }
 

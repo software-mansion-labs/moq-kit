@@ -152,9 +152,9 @@ Add the Swift package and depend on the `MoQKit` product:
 .product(name: "MoQKit", package: "moq-kit")
 ```
 
-The Swift package depends on `https://github.com/moq-dev/moq-swift` from `0.4.5` for its
-Swift abstractions and `moq-swift-ffi` from `0.3.16` (within `0.3.x`) for generated UniFFI
-bindings and the prebuilt XCFramework.
+The Swift package depends on `https://github.com/moq-dev/moq-swift` from `0.22.0` (within
+`0.22.x`) for its Swift abstractions. The wrapper resolves `moq-swift-ffi` for generated
+UniFFI bindings and the prebuilt XCFramework.
 
 The iOS SDK does not add permissions, entitlements, or audio-session configuration for
 you. Camera publishing requires `NSCameraUsageDescription`. Microphone publishing requires
@@ -165,12 +165,15 @@ host app and the extension.
 
 ### Android
 
-Add Maven Central and the Android artifact:
+Add Maven Central for MoQKit and the upstream MoQ repository for its Android dependencies:
 
 ```kotlin
 repositories {
     google()
     mavenCentral()
+    maven("https://maven.moq.dev") {
+        content { includeGroup("dev.moq") }
+    }
 }
 
 dependencies {
@@ -178,9 +181,9 @@ dependencies {
 }
 ```
 
-The Android SDK includes Kotlin APIs backed by the upstream `dev.moq:moq` Maven package,
-using its idiomatic Kotlin facade and aliases. That package resolves `dev.moq:moq-ffi`
-transitively for the generated UniFFI bindings and JNI libraries.
+The Android SDK uses the upstream `dev.moq:moq` Kotlin facade. That package resolves
+`dev.moq:moq-ffi` transitively for the generated UniFFI bindings and JNI libraries.
+Builds using the 0.22 MoQ dependencies need a Kotlin 2.4-compatible Android toolchain.
 
 Android apps must declare the permissions they use. Typical integrations need `INTERNET`.
 Camera publishing needs `CAMERA`, microphone publishing needs `RECORD_AUDIO`, and screen

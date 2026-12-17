@@ -5,16 +5,14 @@ import Moq
 final class MediaTrackOutput {
     private let lock = NSLock()
     private var closed = false
-    private var producer: Moq.MediaProducer?
-    private let broadcast: Moq.BroadcastProducer
-    private let format: String
+    private var producer: Moq.Media.TrackProducer?
+    private let makeProducer: (Data) throws -> Moq.Media.TrackProducer
     private let onActive: () -> Void
     private let onError: (Error) -> Void
 
-    init(broadcast: Moq.BroadcastProducer, format: String,
+    init(makeProducer: @escaping (Data) throws -> Moq.Media.TrackProducer,
          onActive: @escaping () -> Void, onError: @escaping (Error) -> Void) {
-        self.broadcast = broadcast
-        self.format = format
+        self.makeProducer = makeProducer
         self.onActive = onActive
         self.onError = onError
     }
@@ -26,13 +24,12 @@ final class MediaTrackOutput {
         do {
             if producer == nil {
                 guard let initData else { return }
-                producer = try broadcast.publishMedia(format: format, initData: initData)
+                producer = try makeProducer(initData)
                 onActive()
             }
-            try producer?.writeFrame(data, timestampUs: timestampUs)
+            try producer?.writeFrame(data, timestamp: Moq.Timestamp(value: timestampUs, scale: 1_000_000))
         } catch {
             closed = true
-            try? producer?.finish()
             producer = nil
             onError(error)
         }
@@ -43,7 +40,6 @@ final class MediaTrackOutput {
         defer { lock.unlock() }
         guard !closed else { return }
         closed = true
-        try? producer?.finish()
         producer = nil
         onError(error)
     }
@@ -52,7 +48,7 @@ final class MediaTrackOutput {
         lock.lock()
         defer { lock.unlock() }
         closed = true
-        try? producer?.finish()
+        // A finished importer leaves its rendition listed. Release it to remove the rendition.
         producer = nil
     }
 }

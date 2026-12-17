@@ -40,9 +40,8 @@ from upstream packages. See `ARCHITECTURE.md` for the durable generated-artifact
 
 - iOS generated Swift bindings and XCFramework come from the `moq-dev/moq-swift` Swift
   package dependency, not from local moq-kit build scripts.
-- Android production code uses the `dev.moq:moq` Kotlin wrapper. Generated Kotlin bindings
-  and JNI libraries come from its transitive `dev.moq:moq-ffi` Maven dependency, not from
-  local moq-kit build scripts.
+- Android production code uses the `dev.moq:moq` Kotlin wrapper from `maven.moq.dev`.
+  Its transitive `dev.moq:moq-ffi` dependency supplies the generated Kotlin bindings and JNI libraries.
 
 When unsure about generated FFI types or fields, inspect the resolved generated bindings
 (`MoqFFI` from `moq-swift` for iOS, `uniffi.moq` from `dev.moq:moq-ffi` for Android), then
@@ -107,18 +106,24 @@ Android local FFI testing uses Maven local plus an intentionally uncommitted
 
 - `mise run android:ffi-local` builds local arm64 `moq-ffi` and publishes
   `dev.moq:moq-ffi` to Maven local. The committed `dev.moq:moq` wrapper dependency remains
-  resolved from Maven Central and picks up the local bindings through its compatible
+  resolved from `maven.moq.dev` and picks up the local bindings through its compatible
   transitive version range.
-- To make Gradle or Android Studio resolve that local artifact, temporarily add
-  `mavenLocal()` before `mavenCentral()` in the relevant `dependencyResolutionManagement`
-  repositories block.
+- To select a compatible local FFI version even when the upstream repository has a newer
+  patch, temporarily resolve `dev.moq:moq-ffi` and its platform modules exclusively from
+  Maven local in the relevant `dependencyResolutionManagement` repositories block.
 - For the Android SDK project, edit `android/moqkit/settings.gradle.kts` locally:
 
   ```kotlin
   dependencyResolutionManagement {
       repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
       repositories {
-          mavenLocal()
+          exclusiveContent {
+              forRepository { mavenLocal() }
+              filter { includeModuleByRegex("dev\\.moq", "moq-ffi(?:-.*)?") }
+          }
+          maven("https://maven.moq.dev") {
+              content { includeGroup("dev.moq") }
+          }
           google()
           mavenCentral()
       }
@@ -131,20 +136,19 @@ Android local FFI testing uses Maven local plus an intentionally uncommitted
 - Before committing, restore any `settings.gradle.kts` files changed only for local FFI
   testing.
 - `mise run android:ffi-local --clean` removes the local staged artifacts from
-  `vendor/moq`; remove the temporary `mavenLocal()` edits separately.
+  `vendor/moq`; remove the temporary Maven local repository edits separately.
 
 ### iOS local moq-ffi
 
-iOS local FFI testing requires an intentionally uncommitted `Package.swift` edit. SwiftPM
-and Xcode do not have a repo-local Gradle-style property that can swap the dependency
-without changing the manifest.
+iOS local FFI testing requires an intentionally uncommitted `Package.swift` edit. Use an
+upstream checkout with a Swift wrapper compatible with the SDK's `moq-swift` requirement.
 
 1. Run `mise run ios:ffi-local` to build `vendor/moq/swift/MoqFFI.xcframework` and
    `vendor/moq/swift/Sources/MoqFFI/Generated.swift`.
 2. Temporarily change `Package.swift` locally, replacing the published dependency:
 
    ```swift
-   .package(url: "https://github.com/moq-dev/moq-swift", from: "0.4.5")
+   .package(url: "https://github.com/moq-dev/moq-swift", .upToNextMinor(from: "0.22.0"))
    ```
 
    with:
@@ -173,7 +177,7 @@ without changing the manifest.
 
 ### Android
 
-- Current SDK module settings are AGP 9.0.1, Kotlin 2.0.21, `compileSdk 35`, and `minSdk 29`.
+- Current SDK module settings are AGP 9.1.1, Kotlin 2.4.21, `compileSdk 35`, and `minSdk 29`.
 - Use coroutine, `Flow`, lifecycle-owned scope, and Android media API patterns consistent
   with the surrounding code.
 

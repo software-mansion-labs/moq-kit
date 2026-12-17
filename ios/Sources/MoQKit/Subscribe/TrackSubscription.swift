@@ -5,14 +5,14 @@ import Moq
 
 /// How raw MoQ track groups should be delivered.
 public enum TrackDelivery: Sendable, Equatable {
-    /// Delivers groups with monotonically increasing sequence numbers.
+    /// Delivers groups with monotonically increasing start keys.
     ///
-    /// Late groups whose sequence number is lower than or equal to a group already delivered
+    /// Late groups whose start key is lower than or equal to a group already delivered
     /// are skipped.
     case monotonic
-    /// Delivers groups in arrival order.
+    /// Delivers groups as they become available, oldest first among already buffered groups.
     ///
-    /// Sequence numbers may move backwards if older groups arrive after newer ones.
+    /// Start keys may move backwards if older groups arrive after newer ones.
     case arrival
 }
 
@@ -22,7 +22,7 @@ public enum TrackDelivery: Sendable, Equatable {
 public struct TrackObject: Sendable {
     /// The object's payload bytes.
     public let payload: Data
-    /// The sequence number of the MoQ group that contained this object.
+    /// The start key of the MoQ group that contained this object, in the track's timescale.
     public let groupSequence: UInt64
     /// The zero-based index of this object within its group.
     public let objectIndex: UInt64
@@ -172,7 +172,9 @@ public final class TrackSubscription: @unchecked Sendable {
         continuation: AsyncThrowingStream<TrackObject, Error>.Continuation
     ) async {
         do {
-            let track = try await broadcast.subscribeTrack(name: name, subscription: nil)
+            let subscription = delivery == .arrival ? Moq.Subscription(
+                delay: Moq.Delay(min: 0, max: nil), ranges: [.init(order: .ascending)]) : nil
+            let track = try await broadcast.subscribeTrack(name: name, subscription: subscription)
             guard state.setTrack(track) else {
                 continuation.finish()
                 return
@@ -201,7 +203,7 @@ public final class TrackSubscription: @unchecked Sendable {
                     group.cancel()
                 }
 
-                let sequence = group.sequence
+                let sequence = group.start
                 var objectIndex: UInt64 = 0
 
                 while !Task.isCancelled {

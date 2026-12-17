@@ -1,4 +1,5 @@
 import CoreMedia
+import Moq
 import VideoToolbox
 
 /// Hardware H.264 encoder using `VTCompressionSession`.
@@ -385,10 +386,10 @@ public struct VideoEncoderConfig: Sendable, Codable {
         self.naluFormat = naluFormat ?? (codec == .h265 ? .annexB : .avcc)
     }
 
-    var format: String {
+    var format: Moq.Media.VideoFormat {
         switch codec {
-        case .h264: return "avc1"
-        case .h265: return "hev1"
+        case .h264: return .avc1()
+        case .h265: return .h265()
         }
     }
 }

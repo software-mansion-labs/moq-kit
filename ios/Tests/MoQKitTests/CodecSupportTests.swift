@@ -22,7 +22,7 @@ final class VideoCodecSupportTests: XCTestCase {
     private func makeVideoTrack(codec: String) -> VideoTrackInfo {
         VideoTrackInfo(
             name: "video-\(codec)",
-            config: Moq.Video(
+            config: Moq.Media.Video(
                 codec: codec,
                 description: nil,
                 coded: nil,
