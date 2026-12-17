@@ -49,6 +49,9 @@ producers. Registering a publisher with `Session.publish` creates the Moq broadc
 producer at the chosen path, so registration must happen before `Publisher.start`. Camera, multi-camera capture, microphone, screen capture, and raw data emitters
 are platform-specific sources feeding the same publish shape.
 
+On Android, `Session.publish` creates a MoQ 0.22 route and the publisher holds it for
+the lifetime of the publication.
+
 Camera and microphone hardware have explicit reusable start/stop lifetimes, independent
 of preview and publication. Audio/video registration returns `PublishedMediaTrack`;
 `setEnabled(bool)` awaits encoder/media-producer setup or teardown without starting capture.
@@ -59,8 +62,10 @@ Each built-in camera/microphone reserves one publication attachment. A replayed 
 capture snapshot (availability, closed, run generation) drives one `CaptureTrackBinding`
 reconciler together with requested enable state. Only that reconciler creates/destroys the
 encoder. `MediaTrackOutput` fences callbacks per encoder run and lazily creates a wire
-rendition with initialization data. Finishing removes the rendition from the hang catalog.
-An empty publisher stays announced until explicit stop/session end.
+rendition with initialization data. iOS finishes the media producer to remove the rendition.
+On Android, releasing the media producer removes the rendition because MoQ 0.22 retains
+explicitly finished tracks until the broadcast ends. An empty publisher stays announced
+until it stops or its session ends.
 
 Control transitions use one serial queue on iOS and a coroutine mutex on Android. Frame
 and codec callbacks never synchronously wait for control work; errors enqueue notifications.
@@ -74,7 +79,8 @@ remain unchanged; only camera/microphone automatically propagate availability.
 Subscription and discovery are centered on `BroadcastSubscription`, `Broadcast`, `Catalog`,
 and `TrackSubscription`. A session subscribes to announced broadcast paths by prefix. A
 broadcast exposes catalog updates for media playback and raw track subscription for
-app-defined data.
+app-defined data. On Android, the announcement consumer lists routes and MoQKit resolves
+each present broadcast through the consume origin before exposing its prefix-relative path.
 
 Playback is centered on `Player`. A player resolves selected tracks from a catalog,
 subscribes to those tracks, decodes incoming frames with native platform media APIs,
@@ -99,9 +105,9 @@ The demo apps in `examples/ios/demo/MoQDemo` and `examples/android/demo/MoQDemo`
 integration references. They exercise player, publisher, and chat/data-track workflows and
 are usually the fastest manual validation path.
 
-`mise.toml` and `mise-tasks` are the local development command surface. Android package
-builds resolve `dev.moq:moq` through Gradle/Maven Central, and iOS package builds resolve
-`moq-swift` through Swift Package Manager.
+`mise.toml` and `mise-tasks` are the local development command surface. The Android Gradle
+build resolves `dev.moq:moq` from `maven.moq.dev`. The iOS build resolves `moq-swift`
+through Swift Package Manager.
 
 ## Architectural Invariants
 
@@ -126,6 +132,11 @@ connection, but their origins are separate.
 Catalogs describe media tracks. Raw data tracks do not need to appear in a media catalog and
 should remain usable through explicit track subscription APIs.
 
+On Android, `TrackObject.groupSequence` is the group start in the track's timescale for
+timed tracks or the unscaled key for untimed tracks. Legacy, LOC, and CMAF media carry their
+own timing. The Raw and CTS containers use transport timing and require moq-lite-07 on
+every hop of a moq-lite route.
+
 Platform capture, codec, decoder, renderer, and lifecycle details belong in Swift/Kotlin
 wrappers. Transport, relay, broadcast, track, group, and catalog protocol behavior belongs
 below the UniFFI boundary.
@@ -147,9 +158,9 @@ Diagnostics must never apply backpressure to ingest, decode, or rendering. On iO
 not a hardware scanout acknowledgement. The current published `MoqFFI` bindings do not
 expose transport group ranges, so iOS frame events leave group metadata empty.
 
-Connection metrics are connection-scoped rather than player- or track-scoped. Both SDKs
-expose them by converting the generated `MoqConnectionStats` record returned by
-`MoqSession.stats()` into the public `ConnectionStats` type. The snapshot contains the
+Both SDKs expose transport metrics through the public `ConnectionStats` type. iOS converts
+the record returned by `MoqSession.stats()`. Android combines that snapshot with the
+receive estimate from a session-owned bandwidth consumer. The snapshot contains the
 transport's smoothed RTT, a send-rate estimate from the local QUIC congestion controller,
 a receive-rate estimate learned from the peer through MoQ PROBE, and cumulative transport
 byte/packet counters. Every field remains optional because a backend may not report it or
