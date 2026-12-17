@@ -31,10 +31,10 @@ data class ConnectionStats internal constructor(
     val packetsLost: ULong?,
 )
 
-internal fun NativeConnectionStats.toConnectionStats() = ConnectionStats(
-    roundTripTime = rttUs?.let(::durationFromMicroseconds),
-    estimatedSendRateBps = sendRateBps,
-    estimatedReceiveRateBps = recvRateBps,
+internal fun NativeConnectionStats.toConnectionStats(receiveRateBps: ULong?) = ConnectionStats(
+    roundTripTime = rtt,
+    estimatedSendRateBps = estimatedSendRateBps,
+    estimatedReceiveRateBps = receiveRateBps,
     bytesSent = bytesSent,
     bytesReceived = bytesReceived,
     bytesLost = bytesLost,
@@ -42,11 +42,3 @@ internal fun NativeConnectionStats.toConnectionStats() = ConnectionStats(
     packetsReceived = packetsReceived,
     packetsLost = packetsLost,
 )
-
-private fun durationFromMicroseconds(microseconds: ULong): Duration = Duration.ofSeconds(
-    (microseconds / MICROSECONDS_PER_SECOND).toLong(),
-    ((microseconds % MICROSECONDS_PER_SECOND) * NANOSECONDS_PER_MICROSECOND).toLong(),
-)
-
-private const val MICROSECONDS_PER_SECOND = 1_000_000uL
-private const val NANOSECONDS_PER_MICROSECOND = 1_000uL

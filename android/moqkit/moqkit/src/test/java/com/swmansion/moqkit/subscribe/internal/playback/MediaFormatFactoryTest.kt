@@ -7,9 +7,9 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Test
 import uniffi.moq.MoqContainer
-import dev.moq.Audio
-import dev.moq.Dimensions
-import dev.moq.Video
+import dev.moq.media.Audio
+import dev.moq.media.Dimensions
+import dev.moq.media.Video
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 

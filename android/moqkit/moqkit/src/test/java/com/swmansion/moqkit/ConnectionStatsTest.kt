@@ -10,9 +10,8 @@ class ConnectionStatsTest {
     @Test
     fun mapsNativeConnectionStats() {
         val native = NativeConnectionStats(
-            rttUs = 12_345u,
-            sendRateBps = 8_000_000u,
-            recvRateBps = 6_000_000u,
+            rtt = Duration.ofNanos(12_345_000),
+            estimatedSendRateBps = 8_000_000u,
             bytesSent = 101u,
             bytesReceived = 202u,
             bytesLost = 3u,
@@ -21,7 +20,7 @@ class ConnectionStatsTest {
             packetsLost = 1u,
         )
 
-        val stats = native.toConnectionStats()
+        val stats = native.toConnectionStats(receiveRateBps = 6_000_000u)
 
         assertEquals(Duration.ofNanos(12_345_000), stats.roundTripTime)
         assertEquals(8_000_000uL, stats.estimatedSendRateBps)
@@ -37,9 +36,8 @@ class ConnectionStatsTest {
     @Test
     fun preservesUnavailableNativeMetrics() {
         val native = NativeConnectionStats(
-            rttUs = null,
-            sendRateBps = null,
-            recvRateBps = null,
+            rtt = null,
+            estimatedSendRateBps = null,
             bytesSent = null,
             bytesReceived = null,
             bytesLost = null,
@@ -48,7 +46,7 @@ class ConnectionStatsTest {
             packetsLost = null,
         )
 
-        val stats = native.toConnectionStats()
+        val stats = native.toConnectionStats(receiveRateBps = null)
 
         assertNull(stats.roundTripTime)
         assertNull(stats.estimatedSendRateBps)
@@ -62,11 +60,11 @@ class ConnectionStatsTest {
     }
 
     @Test
-    fun mapsRoundTripTimeWithoutOverflowingMicroseconds() {
+    fun preservesNativeRoundTripTimePrecision() {
+        val expected = Duration.ofSeconds(18_446_744_073_709, 551_615_003)
         val native = NativeConnectionStats(
-            rttUs = ULong.MAX_VALUE,
-            sendRateBps = null,
-            recvRateBps = null,
+            rtt = expected,
+            estimatedSendRateBps = null,
             bytesSent = null,
             bytesReceived = null,
             bytesLost = null,
@@ -75,8 +73,7 @@ class ConnectionStatsTest {
             packetsLost = null,
         )
 
-        val stats = native.toConnectionStats()
-        val expected = Duration.ofSeconds(18_446_744_073_709, 551_615_000)
+        val stats = native.toConnectionStats(receiveRateBps = null)
 
         assertEquals(expected, stats.roundTripTime)
     }

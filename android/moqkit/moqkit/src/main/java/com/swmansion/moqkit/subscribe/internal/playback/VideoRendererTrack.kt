@@ -8,7 +8,7 @@ import com.swmansion.moqkit.subscribe.internal.pipeline.FrameBuffer
 import com.swmansion.moqkit.subscribe.internal.pipeline.PipelinePolicies
 import com.swmansion.moqkit.subscribe.internal.pipeline.TimedFrame
 import com.swmansion.moqkit.subscribe.internal.pipeline.TrackTimeline
-import dev.moq.Video
+import dev.moq.media.Video
 import java.time.Duration
 
 /** Processed Annex B video frame ready for MediaCodec input. */

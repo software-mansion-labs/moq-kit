@@ -1,7 +1,7 @@
 package com.swmansion.moqkit.subscribe.internal.playback
 
 import android.media.MediaFormat
-import dev.moq.Video
+import dev.moq.media.Video
 
 internal object VideoMediaFormatFactory {
     fun from(config: Video): MediaFormat? =

@@ -17,16 +17,25 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import dev.moq.BroadcastConsumer
-import uniffi.moq.MoqContainer
-import dev.moq.MediaConsumer
-import dev.moq.MediaFrame as NativeMediaFrame
+import dev.moq.Delay
+import dev.moq.media.AudioRendition
+import dev.moq.media.Container
+import dev.moq.media.MediaFrame as NativeMediaFrame
+import dev.moq.media.ReadFrame
+import dev.moq.media.Rendition
+import dev.moq.media.TrackConfig
+import dev.moq.media.TrackConsumer as MediaConsumer
+import dev.moq.media.Video
+import dev.moq.media.VideoRendition
 import dev.moq.Subscription
+import java.time.Duration
 
 internal interface MediaSubscriptionSource {
     fun subscribeMedia(
         name: String,
-        container: MoqContainer,
+        container: Container,
         maxLatencyMs: ULong,
+        rendition: Rendition?,
     ): MediaConsumerHandle
 }
 
@@ -40,15 +49,30 @@ internal class UniFFIMediaSubscriptionSource(
 ) : MediaSubscriptionSource {
     override fun subscribeMedia(
         name: String,
-        container: MoqContainer,
+        container: Container,
         maxLatencyMs: ULong,
+        rendition: Rendition?,
     ): MediaConsumerHandle =
         UniFFIMediaConsumerHandle(
             subscribe = {
-                consumerProvider().subscribeMedia(
-                    name = name,
-                    container = container,
-                    subscription = Subscription(latencyMaxMs = maxLatencyMs),
+                // Catalog-free requests only specify framing. Legacy and LOC carry timestamps
+                // in each frame, and CMAF describes the media kind in its initialization segment.
+                val config = rendition ?: VideoRendition(
+                    name,
+                    Video(
+                        codec = "",
+                        description = null,
+                        coded = null,
+                        displayAspect = null,
+                        bitrate = null,
+                        framerate = null,
+                        container = container,
+                    ),
+                )
+                val delay = Duration.ofMillis(maxLatencyMs.toLong())
+                MediaConsumer.subscribe(
+                    consumerProvider(),
+                    TrackConfig(config, Subscription(delay = Delay(min = Duration.ZERO, max = delay))),
                 )
             },
         )
@@ -70,7 +94,7 @@ private class UniFFIMediaConsumerHandle(
             if (closed) return null
             consumer
         }
-        if (current != null) return current.next()
+        if (current != null) return current.nextFrame()
 
         val opened = subscribe()
         val ready = synchronized(lock) {
@@ -85,7 +109,14 @@ private class UniFFIMediaConsumerHandle(
             release(opened)
             return null
         }
-        return ready.next()
+        return ready.nextFrame()
+    }
+
+    private suspend fun MediaConsumer.nextFrame(): NativeMediaFrame? {
+        while (true) {
+            val read = next() ?: return null
+            if (read is ReadFrame) return read.frame
+        }
     }
 
     override fun cancel() {
@@ -171,11 +202,21 @@ internal sealed class MediaFrameEvent {
 }
 
 private data class MediaSubscriptionKey(
+    val broadcast: String,
     val name: String,
     val container: MediaContainer,
 ) {
-    constructor(request: MediaTrackRequest) : this(
-        name = request.name,
+    constructor(request: MediaTrackRequest, rendition: Rendition?) : this(
+        broadcast = when (rendition) {
+            is AudioRendition -> rendition.config.broadcast.orEmpty()
+            is VideoRendition -> rendition.config.broadcast.orEmpty()
+            null -> ""
+        },
+        name = when (rendition) {
+            is AudioRendition -> rendition.config.track ?: rendition.id
+            is VideoRendition -> rendition.config.track ?: rendition.id
+            null -> request.name
+        },
         container = request.container,
     )
 }
@@ -193,8 +234,9 @@ internal class MediaSubscriptionRegistry(
     fun subscribeMedia(
         request: MediaTrackRequest,
         bufferingPolicy: MediaTrackBufferingPolicy = MediaTrackBufferingPolicy.Unbounded,
+        rendition: Rendition? = null,
     ): MediaFrameStream {
-        val key = MediaSubscriptionKey(request)
+        val key = MediaSubscriptionKey(request, rendition)
 
         return synchronized(lock) {
             val existing = subscriptions[key]
@@ -208,6 +250,7 @@ internal class MediaSubscriptionRegistry(
                 name = request.name,
                 container = request.container.toRawContainer(),
                 maxLatencyMs = request.targetBuffering.toMillisecondsLongClamped().toULong(),
+                rendition = rendition,
             )
             val subscription = SharedMediaSubscription(
                 consumer = consumer,

@@ -32,7 +32,8 @@ enum class TrackDelivery {
  * A raw object received from a MoQ track.
  *
  * @property payload Application-defined binary payload.
- * @property groupSequence Sequence number of the group that carried this object.
+ * @property groupSequence Start of the group that carried this object, in the track's timescale
+ *   for timed tracks, or the group's unscaled key for untimed tracks.
  * @property objectIndex Object position within the group.
  */
 data class TrackObject(
@@ -186,7 +187,7 @@ class TrackSubscription internal constructor(
     private suspend fun FlowCollector<TrackObject>.emitGroupObjects(
         group: GroupConsumer,
     ) {
-        val sequence = group.sequence()
+        val sequence = group.start()
         var objectIndex = 0uL
 
         while (true) {

@@ -7,7 +7,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.asStateFlow
 import uniffi.moq.MoqContainer
-import dev.moq.MediaFrame as NativeMediaFrame
+import dev.moq.media.MediaFrame as NativeMediaFrame
+import dev.moq.toDuration
 import java.time.Duration
 
 /**
@@ -23,6 +24,12 @@ sealed class MediaContainer {
 
     /** LOC media container. */
     object Loc : MediaContainer()
+
+    /** Media timed by the MoQ transport timestamp. */
+    object Raw : MediaContainer()
+
+    /** Media with a composition offset from the MoQ transport timestamp. */
+    object Cts : MediaContainer()
 
     /**
      * CMAF/fMP4 media container with initialization segment bytes.
@@ -42,6 +49,8 @@ sealed class MediaContainer {
     internal fun toRawContainer(): MoqContainer = when (this) {
         Legacy -> MoqContainer.Legacy
         Loc -> MoqContainer.Loc
+        Raw -> MoqContainer.Raw
+        Cts -> MoqContainer.Cts
         is Cmaf -> MoqContainer.Cmaf(initializationData.copyOf())
     }
 
@@ -49,7 +58,10 @@ sealed class MediaContainer {
         fun fromRaw(container: MoqContainer): MediaContainer = when (container) {
             MoqContainer.Legacy -> Legacy
             MoqContainer.Loc -> Loc
+            MoqContainer.Raw -> Raw
+            MoqContainer.Cts -> Cts
             is MoqContainer.Cmaf -> Cmaf(container.init)
+            MoqContainer.Unknown -> throw IllegalArgumentException("Unsupported MoQ media container")
         }
     }
 }
@@ -117,7 +129,7 @@ class MediaFrame(
 ) {
     internal constructor(raw: NativeMediaFrame) : this(
         payload = raw.payload,
-        timestampUs = raw.timestampUs.toLong(),
+        timestampUs = raw.timestamp.toDuration().inWholeMicroseconds,
         keyframe = raw.keyframe,
     )
 
