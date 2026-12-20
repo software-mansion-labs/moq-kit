@@ -31,6 +31,7 @@ android {
             )
         }
     }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
@@ -46,13 +47,21 @@ val emptyJavadocJar by tasks.registering(Jar::class) {
 }
 
 mavenPublishing {
-    configure(AndroidSingleVariantLibrary(variant = "release", sourcesJar = true, publishJavadocJar = false))
+    configure(
+        AndroidSingleVariantLibrary(
+            variant = "release",
+            sourcesJar = true,
+            publishJavadocJar = false
+        )
+    )
     publishToMavenCentral(SonatypeHost.CENTRAL_PORTAL)
     if (project.hasProperty("signing.keyId") || project.hasProperty("signingInMemoryKey")) {
         signAllPublications()
     }
+
     val publishVersion = project.findProperty("publishVersion")?.toString() ?: "0.0.1-alpha"
     coordinates("com.swmansion.moqkit", "moqkit", publishVersion)
+
     pom {
         name = "MoQ Kit Android SDK"
         description = "Android SDK for Media over QUIC (MOQ) — live streaming over QUIC/WebTransport."
@@ -88,18 +97,24 @@ tasks.withType<DokkaTask>().configureEach {
     dokkaSourceSets {
         create("main") {
             sourceRoots.from(android.sourceSets.getByName("main").java.srcDirs)
+
             val localSdkDir: String? = rootProject.file("local.properties")
                 .takeIf { it.isFile }
                 ?.inputStream()
                 ?.use { stream ->
                     Properties().apply { load(stream) }.getProperty("sdk.dir")
                 }
+
             val sdkDir = System.getenv("ANDROID_HOME")
                 ?: System.getenv("ANDROID_SDK_ROOT")
                 ?: localSdkDir
+
             if (sdkDir != null) {
-                classpath.from(files("$sdkDir/platforms/android-${android.compileSdk ?: 35}/android.jar"))
+                classpath.from(
+                    files("$sdkDir/platforms/android-${android.compileSdk ?: 35}/android.jar")
+                )
             }
+
             val releaseClasspath = configurations.getByName("releaseCompileClasspath")
                 .filter { file -> !file.name.startsWith("moq") }
             classpath.from(releaseClasspath)
@@ -118,6 +133,8 @@ tasks.withType<DokkaTask>().configureEach {
 
 dependencies {
     api(libs.moq)
+    api("dev.moq:moq-ffi-android:0.4.3")
+
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.androidx.core.ktx)
 
@@ -132,3 +149,4 @@ dependencies {
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
 }
+

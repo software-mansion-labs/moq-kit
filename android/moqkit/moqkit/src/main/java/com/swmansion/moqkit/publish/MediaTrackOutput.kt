@@ -1,6 +1,7 @@
 package com.swmansion.moqkit.publish
 
 import dev.moq.BroadcastProducer
+import dev.moq.EncryptionConfig
 import dev.moq.Frame
 import dev.moq.Init
 import dev.moq.MediaProducer
@@ -11,6 +12,7 @@ internal class MediaTrackOutput(
     private val format: String,
     private val onActive: () -> Unit,
     private val onError: (Exception) -> Unit,
+    private val encryptionConfig: EncryptionConfig? = null,
 ) {
     private var closed = false
     private var producer: MediaProducer? = null
@@ -21,7 +23,13 @@ internal class MediaTrackOutput(
         try {
             if (producer == null) {
                 if (initData == null) return
-                producer = broadcast.publishMedia(Init(format = format, data = initData, video = null))
+
+                val init = Init(format = format, data = initData, video = null)
+                producer = if (encryptionConfig != null) {
+                    broadcast.publishMediaWithEncryption(init, encryptionConfig)
+                } else {
+                    broadcast.publishMedia(init)
+                }
                 onActive()
             }
             producer?.writeFrame(Frame(payload = data, timestampUs = timestampUs.toULong()))
@@ -40,8 +48,14 @@ internal class MediaTrackOutput(
     @Synchronized
     fun finish() {
         closed = true
-        try { producer?.finish() } catch (_: Exception) {}
-        try { producer?.close() } catch (_: Exception) {}
+        try {
+            producer?.finish()
+        } catch (_: Exception) {
+        }
+        try {
+            producer?.close()
+        } catch (_: Exception) {
+        }
         producer = null
     }
 }

@@ -1,6 +1,6 @@
 [versions]
 agp = "9.0.1"
-kotlin = "2.0.21"
+kotlin = "2.4.10"
 dokka = "1.9.20"
 mavenPublish = "0.32.0"
 coroutines = "1.9.0"
@@ -17,6 +17,7 @@ androidx-junit = { group = "androidx.test.ext", name = "junit", version.ref = "j
 androidx-espresso-core = { group = "androidx.test.espresso", name = "espresso-core", version.ref = "espressoCore" }
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
 moq = { group = "dev.moq", name = "moq", version.ref = "moq" }
+moq-ffi-android = { group = "dev.moq", name = "moq-ffi-android", version.ref = "moq" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
