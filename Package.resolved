@@ -5,8 +5,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/moq-dev/moq-swift",
       "state" : {
-        "revision" : "c9456733b61a1d7b2393f2a5623359e22bc79581",
-        "version" : "0.4.5"
+        "revision" : "f533a24437e19d94c0f7732fedde2f12a22a73a1",
+        "version" : "0.22.1"
       }
     },
     {
@@ -14,8 +14,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/moq-dev/moq-swift-ffi",
       "state" : {
-        "revision" : "3db65feb5b4e87d44049f682dddedc233cf35bf1",
-        "version" : "0.3.16"
+        "revision" : "e96a8a4591ecaa15e2d290dca698be8d16115096",
+        "version" : "0.22.5"
       }
     },
     {
