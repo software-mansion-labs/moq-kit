@@ -1,28 +1,29 @@
 import CoreMedia
+import Foundation
 
 /// A thread-safe clock that converts presentation timestamps to microseconds
-/// relative to the first frame received across all tracks.
+/// relative to the first successful write across all tracks.
 ///
 /// All tracks in a ``Publisher`` share the same `PublisherClock` instance so that
 /// audio and video timestamps are aligned to a common epoch.
 final class PublisherClock: @unchecked Sendable {
     private var epoch: CMTime?
-    private let lock = UnfairLock()
+    private let lock = NSLock()
 
-    /// Convert a presentation timestamp to microseconds relative to stream start.
-    ///
-    /// The first call establishes the epoch and returns `0`. Subsequent calls
-    /// return the offset from that epoch.
-    func timestampUs(from pts: CMTime) -> UInt64 {
-        lock.withLock {
-            guard let epoch else {
-                self.epoch = pts
-                return 0
-            }
-            let delta = CMTimeSubtract(pts, epoch)
-            let us = CMTimeConvertScale(delta, timescale: 1_000_000, method: .default)
-            return UInt64(max(0, us.value))
+    /// Commits the epoch only when the first eligible write succeeds.
+    func write(at pts: CMTime, _ operation: (UInt64) throws -> Void) rethrows {
+        guard pts.isNumeric else { return }
+        let existingEpoch: CMTime? = try lock.withLock {
+            if let epoch { return epoch }
+            try operation(0)
+            epoch = pts
+            return nil
         }
+        guard let existingEpoch else { return }
+        let delta = CMTimeSubtract(pts, existingEpoch)
+        let us = CMTimeConvertScale(delta, timescale: 1_000_000, method: .default)
+        guard us.isNumeric else { return }
+        try operation(UInt64(max(0, us.value)))
     }
 
     /// Reset the clock for restarting a broadcast.

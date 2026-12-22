@@ -14,6 +14,19 @@ protocol VideoRendererDelegate: AnyObject, Sendable {
     )
 }
 
+protocol VideoSampleRendering: Sendable {
+    var isReadyForMoreMediaData: Bool { get }
+    var status: AVQueuedSampleBufferRenderingStatus { get }
+    var error: Error? { get }
+    var requiresFlushToResumeDecoding: Bool { get }
+    func requestMediaDataWhenReady(on queue: DispatchQueue, using block: @escaping @Sendable () -> Void)
+    func stopRequestingMediaData()
+    func enqueue(_ sampleBuffer: CMSampleBuffer)
+    func flush(removeDisplayedImage: Bool)
+}
+
+extension VideoRenderTarget: VideoSampleRendering {}
+
 /// Video playback pipeline: drains compressed frames from a `VideoRendererTrack` into
 /// `AVSampleBufferDisplayLayer` (which handles VideoToolbox decoding internally).
 ///
@@ -29,22 +42,15 @@ protocol VideoRendererDelegate: AnyObject, Sendable {
 ///   when the pending track is too far behind. Emergency swap fires when the active
 ///   track drains empty.
 ///
-/// Thread safety: `VideoRendererTrack.insert` is called from the ingest task; the
-/// `requestMediaDataWhenReady` callback (and all mutations of `activeTrack`/`pendingTrack`)
-/// run on `enqueueQueue`.
+/// The player's serial queue owns frame insertion, display readiness callbacks
+/// and all mutations of `activeTrack` and `pendingTrack`.
 final class VideoRenderer: @unchecked Sendable {
-    private static let enqueueQueueKey = DispatchSpecificKey<Void>()
-
-    private struct RenderDelay {
-        let frontDisplayTimeUs: UInt64
-        let playheadUs: UInt64
-        let renderLeadUs: UInt64
-    }
+    private let enqueueQueueKey = DispatchSpecificKey<Void>()
 
     // MARK: - Rendering surface
 
     let layer: AVSampleBufferDisplayLayer
-    private let renderTarget: VideoRenderTarget
+    private let renderTarget: any VideoSampleRendering
 
     // MARK: - Track-switch state
 
@@ -70,9 +76,12 @@ final class VideoRenderer: @unchecked Sendable {
 
     // MARK: - Playback state
 
+    private var isRunning = false
     private var timelineStarted: Bool
     private weak var delegate: (any VideoRendererDelegate)?
     private var lastKnownClockTimeUs: UInt64 = 0
+    private var videoClockOffsetUs: Int64?
+    private var lastSubmittedOffsetUs: Int64?
     private var isPlaybackStartEventArmed = true
 
     // MARK: - Stall state
@@ -86,7 +95,9 @@ final class VideoRenderer: @unchecked Sendable {
     private var pendingStallCheck: DispatchWorkItem?
     private var stallCheckGeneration: UInt64 = 0
     private var pendingDrainWakeup: DispatchWorkItem?
+    private var drainWakeupGeneration: UInt64 = 0
     private var pendingSwitchTimeout: DispatchWorkItem?
+    private var switchTimeoutGeneration: UInt64 = 0
 
     // MARK: - Diagnostic state
 
@@ -100,19 +111,19 @@ final class VideoRenderer: @unchecked Sendable {
         layer: AVSampleBufferDisplayLayer,
         delegate: any VideoRendererDelegate,
         pipelineBus: PipelineBus,
-        stallAttributor: PipelineStallAttributor
+        stallAttributor: PipelineStallAttributor,
+        enqueueQueue: DispatchQueue,
+        renderTarget: (any VideoSampleRendering)? = nil
     ) {
         self.layer = layer
-        self.renderTarget = VideoRenderTarget(layer: layer)
+        self.renderTarget = renderTarget ?? VideoRenderTarget(layer: layer)
         self.timing = timing
         self.timestampMapper = timestampMapper
         self.pipelineBus = pipelineBus
         self.stallAttributor = stallAttributor
         self.delegate = delegate
         self.activeTrack = track
-        let enqueueQueue = DispatchQueue(
-            label: "com.swmansion.MoQKit.VideoEnqueue", qos: .userInteractive)
-        enqueueQueue.setSpecific(key: Self.enqueueQueueKey, value: ())
+        enqueueQueue.setSpecific(key: enqueueQueueKey, value: ())
         self.enqueueQueue = enqueueQueue
 
         timing.attachVideoLayer(layer)
@@ -123,9 +134,11 @@ final class VideoRenderer: @unchecked Sendable {
 
     /// Arms `requestMediaDataWhenReady` and registers the active track's data-available callback.
     func start() {
-        let queue = self.enqueueQueue
-        activeTrack.setOnDataAvailable(makeDataAvailableCallback())
-        queue.async { self.armVideoEnqueue() }
+        enqueueQueue.async {
+            self.isRunning = true
+            self.activeTrack.setOnDataAvailable(self.makeDataAvailableCallback())
+            self.armVideoEnqueue()
+        }
         KitLogger.player.debug(
             "VideoRenderer started clock=\(self.timing.isVideoDriven ? "video-driven" : "audio-driven")"
         )
@@ -137,6 +150,7 @@ final class VideoRenderer: @unchecked Sendable {
             KitLogger.player.debug(
                 "VideoRenderer stopping clock=\(self.timing.isVideoDriven ? "video-driven" : "audio-driven"), timelineStarted=\(self.timelineStarted), bufferFillMs=\(self.activeTrack.depthMs), hasPendingTrack=\(self.pendingTrack != nil)"
             )
+            isRunning = false
             activeTrack.setOnDataAvailable(nil)
             pendingTrack?.setOnDataAvailable(nil)
             pendingTrack = nil
@@ -156,11 +170,11 @@ final class VideoRenderer: @unchecked Sendable {
             stallHorizon.reset()
             videoStallStartedNanos = nil
             videoStallCause = nil
-            pendingDrainWakeup?.cancel()
-            pendingDrainWakeup = nil
-            pendingSwitchTimeout?.cancel()
-            pendingSwitchTimeout = nil
+            cancelDrainWakeup()
+            cancelSwitchTimeout()
             lastKnownClockTimeUs = 0
+            videoClockOffsetUs = nil
+            lastSubmittedOffsetUs = nil
             isPlaybackStartEventArmed = true
             hasLoggedFirstEnqueue = false
             hasLoggedNoActiveFrame = false
@@ -176,8 +190,7 @@ final class VideoRenderer: @unchecked Sendable {
             renderTarget.flush(removeDisplayedImage: true)
             cancelVideoStallCheck()
             stallHorizon.reset()
-            pendingDrainWakeup?.cancel()
-            pendingDrainWakeup = nil
+            cancelDrainWakeup()
             isPlaybackStartEventArmed = true
             hasLoggedNoActiveFrame = false
         }
@@ -192,8 +205,12 @@ final class VideoRenderer: @unchecked Sendable {
         onAborted: @escaping () -> Void
     ) {
         enqueueQueue.async {
+            guard self.isRunning else {
+                onAborted()
+                return
+            }
             KitLogger.player.debug("VideoRenderer installed pending track for seamless switch")
-            // Discard any previous pending track without firing its callback.
+            // Retire any previous pending track before replacing its callbacks.
             self.pendingTrack?.setOnDataAvailable(nil)
             self.onTrackAborted?()
             track.setBufferState(.pending)
@@ -205,23 +222,83 @@ final class VideoRenderer: @unchecked Sendable {
                 nowNanos: DispatchTime.now().uptimeNanoseconds
             )
             self.emitSwitchProgress(.preparing, track: track)
-            // Re-arm so the loop re-evaluates the swap strategy when pending gets data.
             track.setOnDataAvailable(self.makeDataAvailableCallback())
             self.scheduleSwitchTimeout()
+            // The reader can already have delivered its only keyframe.
+            self.armVideoEnqueue()
         }
+    }
+
+    /// Called by admission on the playback queue. Coverage from the previous
+    /// timestamp domain cannot decide whether a rewound keyframe is visible.
+    func resetTimeline(for track: VideoRendererTrack) {
+        dispatchPrecondition(condition: .onQueue(enqueueQueue))
+        guard isRunning, activeTrack === track else { return }
+        renderTarget.stopRequestingMediaData()
+        renderTarget.flush(removeDisplayedImage: false)
+        cancelDrainWakeup()
+        cancelVideoStallCheck()
+        stallHorizon.resetCoverage()
+        lastKnownClockTimeUs = 0
+        if timing.isVideoDriven {
+            timing.setRate(0)
+            timelineStarted = false
+            videoClockOffsetUs = nil
+        }
+        lastSubmittedOffsetUs = nil
+        emitDisplayFlush(
+            reason: .timelineReset, trigger: "Video timeline reset",
+            droppedFrames: 0, track: track
+        )
     }
 
     /// Update the target buffering depth for the active track.
     func updateTargetBuffering(_ targetBuffering: Duration) {
         enqueueQueue.async {
-            let activeBecamePlayable = self.activeTrack.updateTargetBuffering(targetBuffering)
+            self.activeTrack.updateTargetBuffering(targetBuffering)
             self.pendingTrack?.updateTargetBuffering(targetBuffering)
             if self.timing.isVideoDriven, self.timelineStarted {
                 self.syncClockToTargetLatency()
             }
-            if self.timing.isVideoDriven || activeBecamePlayable {
-                self.armVideoEnqueue()
+            self.armVideoEnqueue()
+        }
+    }
+
+    /// Hands the existing video layer and subscription over after audio rendering stops.
+    func takeOverForVideo() {
+        syncOnEnqueueQueue {
+            guard isRunning, let clock = timing as? AudioDrivenClock, !clock.isVideoDriven else {
+                return
             }
+            renderTarget.stopRequestingMediaData()
+            cancelDrainWakeup()
+            cancelVideoStallCheck()
+            // Keep the native decoder and its reference frames. Continue scheduling
+            // in the presentation domain used by the already submitted pictures.
+            videoClockOffsetUs = lastSubmittedOffsetUs
+            clock.takeOverForVideo()
+            timestampMapper?.setAudioTimeline(nil)
+            timelineStarted = stallHorizon.latestSubmittedPTSUs != nil
+            // Advance the clock before requesting more data. A full render
+            // target can't ask for samples until its queued pictures are due.
+            lastKnownClockTimeUs = stallHorizon.takeoverPositionUs(
+                playheadUs: clock.currentTimeUs,
+                targetBufferingUs: activeTrack.targetBuffering.microsecondsUInt64Clamped
+            )
+            clock.setRate(
+                timelineStarted && !stallHorizon.isStalled ? 1 : 0,
+                timeUs: lastKnownClockTimeUs
+            )
+            if timelineStarted { evaluateVideoStallStart() }
+            armVideoEnqueue()
+        }
+    }
+
+    var hasPendingPresentation: Bool {
+        syncOnEnqueueQueue {
+            if activeTrack.diagnosticDepth.frames > 0 { return true }
+            guard let end = stallHorizon.submittedHorizonEndUs else { return false }
+            return end > timing.currentTimeUs
         }
     }
 
@@ -229,7 +306,17 @@ final class VideoRenderer: @unchecked Sendable {
 
     var hasPendingTrack: Bool { syncOnEnqueueQueue { pendingTrack != nil } }
 
-    var activeTimeline: TrackTimeline { syncOnEnqueueQueue { activeTrack.timeline } }
+    /// Use the same timestamp mapping as submission, including the offset retained
+    /// after audio ends. Sampling the raw video timeline can report false latency.
+    var liveTimeForStats: Int64? {
+        syncOnEnqueueQueue {
+            guard let edge = activeTrack.timeline.liveEdgeUs(), edge >= 0 else { return nil }
+            let mapped = TimestampDomainMapper.audioTimeUs(
+                videoTimeUs: UInt64(edge), offsetUs: videoOffsetUs()
+            )
+            return Int64(exactly: mapped)
+        }
+    }
 
     var activeDiagnosticDepth: BufferDepth {
         syncOnEnqueueQueue { activeTrack.diagnosticDepth }
@@ -238,15 +325,24 @@ final class VideoRenderer: @unchecked Sendable {
     // MARK: - Private: drain loop
 
     private func armVideoEnqueue() {
+        guard isRunning else { return }
         renderTarget.requestMediaDataWhenReady(on: enqueueQueue) { [weak self] in
-            guard let self else { return }
+            guard let self, self.isRunning else { return }
 
-            self.pendingDrainWakeup?.cancel()
-            self.pendingDrainWakeup = nil
+            self.cancelDrainWakeup()
 
             guard self.recoverDisplayIfNeeded() else {
                 self.renderTarget.stopRequestingMediaData()
                 return
+            }
+
+            // A cold or starved active reader may have no clock progress to
+            // trigger the regular cut-in loop, even with a pending keyframe ready.
+            if self.activeTrack.peekFront() == nil {
+                self.advancePendingTrackSwapIfNeeded()
+                if self.activeTrack.peekFront() == nil {
+                    self.promotePendingTrackIfReady()
+                }
             }
 
             guard self.prepareClockForDrain() else {
@@ -257,22 +353,79 @@ final class VideoRenderer: @unchecked Sendable {
             while self.renderTarget.isReadyForMoreMediaData {
                 self.advancePendingTrackSwapIfNeeded()
 
-                guard let front = self.activeTrack.peekFront() else {
+                guard let front = self.activeTrack.frontForScheduling() else {
                     self.handleNoActiveFrame()
                     return
                 }
 
-                if let delay = self.renderDelay(forVideoTimestampUs: front.timestampUs) {
+                let offset = self.videoOffsetUs()
+                let playheadUs = self.currentPlaybackTimeUs()
+                let sourcePlayheadUs = self.recordPlayhead(playheadUs, offsetUs: offset)
+                let sample = self.displaySampleBuffer(
+                    for: front.entry.item.sampleBuffer,
+                    sourceTimestampUs: front.entry.timestampUs,
+                    offsetUs: offset
+                )
+                let displayUs = MediaClockTime.timestampUs(from: sample.presentationTime)
+                let durationUs = self.stallHorizon.durationUs(
+                    at: displayUs,
+                    sampleDurationUs: VideoPresentationHorizon.sampleDurationUs(sample.sampleBuffer),
+                    frontFrameIntervalUs: front.intervalUs
+                )
+                let nextDisplayUs = front.intervalUs.map { intervalUs in
+                    TimestampDomainMapper.audioTimeUs(
+                        videoTimeUs: front.entry.timestampUs + intervalUs, offsetUs: offset
+                    )
+                }
+                let decision = VideoDrainPolicy.decide(
+                    presentationUs: displayUs,
+                    durationUs: durationUs,
+                    playheadUs: playheadUs,
+                    leadUs: VideoDrainPolicy.renderLeadUs(intervalUs: front.intervalUs),
+                    latestSubmittedPTSUs: self.stallHorizon.latestSubmittedPTSUs,
+                    videoDriven: self.timing.isVideoDriven,
+                    stalled: self.stallHorizon.isStalled,
+                    nextPresentationUs: nextDisplayUs,
+                    sourceOrder: front.sourceOrder
+                )
+                if case .wait(let delayUs) = decision {
                     self.renderTarget.stopRequestingMediaData()
-                    self.scheduleDrainWakeup(delay)
+                    self.scheduleDrainWakeup(afterUs: delayUs)
                     self.evaluateVideoStallStart()
                     return
                 }
 
-                guard self.enqueueNextActiveFrame() else {
-                    self.handleNoActiveFrame()
-                    return
+                guard let dequeue = self.activeTrack.dequeue(expected: front.entry) else {
+                    continue
                 }
+                let playable: Bool
+                let submissionPlayheadUs: UInt64
+                let immediate: Bool
+                switch decision {
+                case .submit(let display):
+                    playable = display
+                    immediate = false
+                    submissionPlayheadUs = playheadUs
+                case .displayImmediately:
+                    playable = true
+                    immediate = true
+                    submissionPlayheadUs = playheadUs
+                case .reanchor(let positionUs):
+                    self.lastKnownClockTimeUs = positionUs
+                    self.timing.setRate(0, timeUs: positionUs)
+                    self.stallHorizon.resetCoverage()
+                    playable = true
+                    immediate = false
+                    submissionPlayheadUs = positionUs
+                    self.recordPlayhead(positionUs, offsetUs: offset)
+                case .wait:
+                    preconditionFailure("Wait is handled before dequeue")
+                }
+                self.enqueueActiveFrame(
+                    dequeue, sample: sample, playable: playable, immediate: immediate,
+                    playheadUs: submissionPlayheadUs, sourcePlayheadUs: sourcePlayheadUs,
+                    durationUs: durationUs
+                )
             }
 
             self.evaluateVideoStallStart()
@@ -280,6 +433,10 @@ final class VideoRenderer: @unchecked Sendable {
     }
 
     private func prepareClockForDrain() -> Bool {
+        if let delayUs = activeTrack.prepareForDrain(nowUs: DispatchTime.now().uptimeNanoseconds / 1_000) {
+            scheduleDrainWakeup(afterUs: delayUs)
+            return false
+        }
         guard timing.isVideoDriven else { return true }
 
         if !timelineStarted {
@@ -292,7 +449,7 @@ final class VideoRenderer: @unchecked Sendable {
     }
 
     private func syncOnEnqueueQueue<T>(_ body: () throws -> T) rethrows -> T {
-        if DispatchQueue.getSpecific(key: Self.enqueueQueueKey) != nil {
+        if DispatchQueue.getSpecific(key: enqueueQueueKey) != nil {
             return try body()
         }
         return try enqueueQueue.sync(execute: body)
@@ -326,7 +483,11 @@ final class VideoRenderer: @unchecked Sendable {
         }
 
         switch switchController.onActiveProgress(sourcePlayheadUs) {
-        case .cutIn(let keyframePts):
+        case .cutIn:
+            // Whole-GOP eviction may have replaced the keyframe we planned to use.
+            guard let keyframePts = pending.firstKeyframePts, keyframePts <= sourcePlayheadUs else {
+                return
+            }
             pending.discardNonKeyframesBeforePts(keyframePts)
             pending.setBufferState(.playing)
             performSwap(to: pending)
@@ -366,50 +527,35 @@ final class VideoRenderer: @unchecked Sendable {
         }
     }
 
-    private func renderDelay(forVideoTimestampUs timestampUs: UInt64) -> RenderDelay? {
-        guard timing.isVideoDriven else { return nil }
-
-        let playheadUs = currentPlaybackTimeUs()
-        let leadUs = renderLeadUs()
-        let renderBoundUs = addClamping(playheadUs, leadUs)
-        let frontDisplayTimeUs = displayTimeUs(forVideoTimeUs: timestampUs)
-
-        guard frontDisplayTimeUs > renderBoundUs else { return nil }
-        return RenderDelay(
-            frontDisplayTimeUs: frontDisplayTimeUs,
-            playheadUs: playheadUs,
-            renderLeadUs: leadUs
-        )
-    }
-
-    @discardableResult
-    private func enqueueNextActiveFrame() -> Bool {
-        let frontFrameIntervalUs = activeTrack.frontFrameIntervalUs
-        guard let dequeue = activeTrack.dequeue() else { return false }
+    private func enqueueActiveFrame(
+        _ dequeue: VideoRendererTrack.DequeueResult,
+        sample displaySample: (sampleBuffer: CMSampleBuffer, presentationTime: CMTime, offsetUs: Int64?),
+        playable: Bool,
+        immediate: Bool,
+        playheadUs: UInt64,
+        sourcePlayheadUs: UInt64,
+        durationUs: UInt64
+    ) {
         let entry = dequeue.entry
-        let playable = dequeue.playable
 
-        let displaySample = displaySampleBuffer(
-            for: entry.item.sampleBuffer,
-            sourceTimestampUs: entry.timestampUs)
-
+        if immediate {
+            setSampleAttachment(kCMSampleAttachmentKey_DisplayImmediately, on: displaySample.sampleBuffer)
+        }
         if !playable {
-            doNotDisplaySample(displaySample.sampleBuffer)
-            let dropDiagnostics = dequeue.targetPlaybackUs.map { targetPlaybackUs in
-                FrameDropDiagnostics(
-                    decision: .staleVsPlayback(
-                        reference: .targetPlayback,
-                        referenceTimestampUs: targetPlaybackUs,
-                        timestampDeltaUs: Int64(clamping: entry.timestampUs)
-                            - targetPlaybackUs,
-                        toleranceUs: nil
-                    ),
-                    playheadUs: dequeue.playheadUs,
-                    bufferDepthBefore: dequeue.depthBefore,
-                    bufferDepthAfter: dequeue.depthAfter,
-                    bufferLimits: activeTrack.bufferLimits
-                )
-            }
+            setSampleAttachment(kCMSampleAttachmentKey_DoNotDisplay, on: displaySample.sampleBuffer)
+            let referenceUs = Int64(clamping: sourcePlayheadUs)
+            let dropDiagnostics = FrameDropDiagnostics(
+                decision: .staleVsPlayback(
+                    reference: .playhead,
+                    referenceTimestampUs: referenceUs,
+                    timestampDeltaUs: Int64(clamping: entry.timestampUs) - referenceUs,
+                    toleranceUs: durationUs
+                ),
+                playheadUs: referenceUs,
+                bufferDepthBefore: dequeue.depthBefore,
+                bufferDepthAfter: dequeue.depthAfter,
+                bufferLimits: activeTrack.bufferLimits
+            )
             pipelineBus.emit(.frameDropped(
                 context: pipelineContext(
                     for: activeTrack,
@@ -428,16 +574,18 @@ final class VideoRenderer: @unchecked Sendable {
         ))
         renderTarget.enqueue(displaySample.sampleBuffer)
         if playable {
+            activeTrack.recordSubmittedSource(entry.timestampUs, immediate: immediate)
+            lastSubmittedOffsetUs = displaySample.offsetUs
             pipelineBus.emit(.frameRendered(
                 context: pipelineContext(for: activeTrack),
                 ptsUs: Int64(clamping: entry.timestampUs),
                 renderNanos: DispatchTime.now().uptimeNanoseconds
             ))
-            let submissionDecision = stallHorizon.recordSubmittedSample(
-                sampleBuffer: displaySample.sampleBuffer,
-                presentationTime: displaySample.presentationTime,
-                frontFrameIntervalUs: frontFrameIntervalUs,
-                playheadUs: currentPlaybackTimeUs()
+            let submissionDecision = stallHorizon.recordSubmission(
+                presentationTimeUs: immediate
+                    ? playheadUs : MediaClockTime.timestampUs(from: displaySample.presentationTime),
+                durationUs: durationUs,
+                playheadUs: playheadUs
             )
             switch submissionDecision {
             case .ignored, .horizonExtended:
@@ -460,7 +608,6 @@ final class VideoRenderer: @unchecked Sendable {
                 "VideoRenderer enqueued first frame sourceTimestampUs=\(entry.timestampUs), presentationTimeUs=\(MediaClockTime.timestampUs(from: displaySample.presentationTime)), playable=\(playable), bufferFillMs=\(self.activeTrack.depthMs)"
             )
         }
-        return true
     }
 
     private func emitPlaybackStartIfArmed(
@@ -492,28 +639,26 @@ final class VideoRenderer: @unchecked Sendable {
         guard activeTrack.state == VideoRendererTrack.State.playing else {
             return false
         }
-        guard
-            let sourceStartUs = activeTrack.targetPlaybackPTS()
-                ?? activeTrack.peekFront()?.timestampUs
-        else {
-            return false
-        }
+        guard let targetUs = activeTrack.bufferedTargetUs(starting: true) else { return false }
+        let startUs = TimestampDomainMapper.audioTimeUs(
+            videoTimeUs: targetUs, offsetUs: videoOffsetUs()
+        )
 
-        let startUs = displayTimeUs(forVideoTimeUs: sourceStartUs)
         timelineStarted = true
         lastKnownClockTimeUs = startUs
-        timing.setRate(1.0, timeUs: startUs)
+        timing.setRate(stallHorizon.isStalled ? 0 : 1, timeUs: startUs)
         KitLogger.player.debug(
-            "VideoRenderer started video-driven clock sourceStartUs=\(sourceStartUs), displayStartUs=\(startUs), bufferFillMs=\(self.activeTrack.depthMs)"
+            "VideoRenderer started video-driven clock displayStartUs=\(startUs), bufferFillMs=\(self.activeTrack.depthMs)"
         )
         return true
     }
 
     private func syncClockToTargetLatency() {
         guard !stallHorizon.isStalled else { return }
-        guard let desiredSourceUs = activeTrack.targetPlaybackPTS() else { return }
-
-        let desiredPlayheadUs = displayTimeUs(forVideoTimeUs: desiredSourceUs)
+        guard let targetUs = activeTrack.bufferedTargetUs(starting: false) else { return }
+        let desiredPlayheadUs = TimestampDomainMapper.audioTimeUs(
+            videoTimeUs: targetUs, offsetUs: videoOffsetUs()
+        )
         let currentPlayheadUs = currentPlaybackTimeUs()
 
         let decision = clockController.decision(
@@ -552,7 +697,9 @@ final class VideoRenderer: @unchecked Sendable {
     }
 
     private func evaluateVideoStallStart() {
-        switch stallHorizon.evaluateStallStart(at: currentPlaybackTimeUs()) {
+        let playheadUs = currentPlaybackTimeUs()
+        recordPlayhead(playheadUs, offsetUs: videoOffsetUs())
+        switch stallHorizon.evaluateStallStart(at: playheadUs) {
         case .buffering:
             cancelVideoStallCheck()
         case .wait(let delayUs):
@@ -591,10 +738,12 @@ final class VideoRenderer: @unchecked Sendable {
     }
 
     private func beginVideoStall() {
-        let stalledAtUs = currentPlaybackTimeUs()
-        lastKnownClockTimeUs = stalledAtUs
         if timing.isVideoDriven {
             timing.setRate(0)
+            cancelDrainWakeup()
+            if activeTrack.frontForScheduling() != nil {
+                enqueueQueue.async { self.armVideoEnqueue() }
+            }
         }
         let now = DispatchTime.now().uptimeNanoseconds
         let cause = stallAttributor.cause(
@@ -640,20 +789,19 @@ final class VideoRenderer: @unchecked Sendable {
         return true
     }
 
-    private func scheduleDrainWakeup(_ delay: RenderDelay) {
-        let wakeAtUs =
-            delay.frontDisplayTimeUs > delay.renderLeadUs
-            ? delay.frontDisplayTimeUs - delay.renderLeadUs
-            : 0
-        let delayUs = wakeAtUs > delay.playheadUs ? wakeAtUs - delay.playheadUs : 0
-        scheduleDrainWakeup(afterUs: delayUs)
+    private func cancelDrainWakeup() {
+        pendingDrainWakeup?.cancel()
+        pendingDrainWakeup = nil
+        drainWakeupGeneration &+= 1
     }
 
     private func scheduleDrainWakeup(afterUs delayUs: UInt64) {
-        pendingDrainWakeup?.cancel()
+        cancelDrainWakeup()
+        let generation = drainWakeupGeneration
         let workItem = DispatchWorkItem { [weak self] in
-            self?.pendingDrainWakeup = nil
-            self?.armVideoEnqueue()
+            guard let self, self.drainWakeupGeneration == generation else { return }
+            self.pendingDrainWakeup = nil
+            self.armVideoEnqueue()
         }
         pendingDrainWakeup = workItem
         enqueueQueue.asyncAfter(
@@ -664,54 +812,25 @@ final class VideoRenderer: @unchecked Sendable {
 
     private func currentPlaybackTimeUs() -> UInt64 {
         let clockTimeUs = timing.currentTimeUs
-        if clockTimeUs >= lastKnownClockTimeUs {
-            lastKnownClockTimeUs = clockTimeUs
-            return clockTimeUs
-        }
+        guard timing.isVideoDriven else { return clockTimeUs }
+        lastKnownClockTimeUs = max(lastKnownClockTimeUs, clockTimeUs)
         return lastKnownClockTimeUs
     }
 
     private func currentSourceVideoTimeUs() -> UInt64 {
-        let playbackTimeUs = currentPlaybackTimeUs()
-        let sourceTime = timestampMapper?.videoTimeUs(
-            audioTimeUs: playbackTimeUs,
-            thresholdUs: ptsCorrectionThresholdUs
-        ) ?? playbackTimeUs
-        activeTrack.timeline.onPlaybackPosition(Int64(clamping: sourceTime))
-        return sourceTime
+        recordPlayhead(currentPlaybackTimeUs(), offsetUs: videoOffsetUs())
     }
 
-    private func displayTimeUs(forVideoTimeUs timestampUs: UInt64) -> UInt64 {
-        timestampMapper?.audioTimeUs(
-            videoTimeUs: timestampUs,
-            thresholdUs: ptsCorrectionThresholdUs
-        ) ?? timestampUs
+    @discardableResult
+    private func recordPlayhead(_ playbackUs: UInt64, offsetUs: Int64?) -> UInt64 {
+        let sourceUs = TimestampDomainMapper.videoTimeUs(audioTimeUs: playbackUs, offsetUs: offsetUs)
+        activeTrack.timeline.onPlaybackPosition(Int64(clamping: sourceUs))
+        return sourceUs
     }
 
-    private func renderLeadUs() -> UInt64 {
-        guard let frameIntervalUs = activeTrack.frontFrameIntervalUs,
-            frameIntervalUs > 0
-        else {
-            return PipelinePolicies.render.fallbackLeadUs
-        }
-
-        return min(
-            multiplyClamping(
-                frameIntervalUs,
-                by: PipelinePolicies.render.frameIntervalMultiplier
-            ),
-            PipelinePolicies.render.maxLeadUs
-        )
-    }
-
-    private func addClamping(_ lhs: UInt64, _ rhs: UInt64) -> UInt64 {
-        let result = lhs.addingReportingOverflow(rhs)
-        return result.overflow ? UInt64.max : result.partialValue
-    }
-
-    private func multiplyClamping(_ value: UInt64, by multiplier: UInt64) -> UInt64 {
-        let result = value.multipliedReportingOverflow(by: multiplier)
-        return result.overflow ? UInt64.max : result.partialValue
+    private func videoOffsetUs() -> Int64? {
+        if timing.isVideoDriven { return videoClockOffsetUs }
+        return timestampMapper?.videoOffsetUs(thresholdUs: ptsCorrectionThresholdUs)
     }
 
     /// Atomically promotes `newTrack` to active, fires `onTrackActivated`, and re-registers
@@ -722,8 +841,7 @@ final class VideoRenderer: @unchecked Sendable {
         timestampMapper?.setVideoTimeline(newTrack.timeline)
         pendingTrack = nil
         switchController.complete()
-        pendingSwitchTimeout?.cancel()
-        pendingSwitchTimeout = nil
+        cancelSwitchTimeout()
         isPlaybackStartEventArmed = true
         newTrack.setOnDataAvailable(makeDataAvailableCallback())
         KitLogger.player.debug("VideoRenderer: swapped to pending track")
@@ -733,10 +851,17 @@ final class VideoRenderer: @unchecked Sendable {
         onTrackAborted = nil
     }
 
-    private func scheduleSwitchTimeout() {
+    private func cancelSwitchTimeout() {
         pendingSwitchTimeout?.cancel()
+        pendingSwitchTimeout = nil
+        switchTimeoutGeneration &+= 1
+    }
+
+    private func scheduleSwitchTimeout() {
+        cancelSwitchTimeout()
+        let generation = switchTimeoutGeneration
         let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
+            guard let self, self.switchTimeoutGeneration == generation else { return }
             self.pendingSwitchTimeout = nil
             self.advancePendingTrackSwapIfNeeded()
         }
@@ -752,8 +877,7 @@ final class VideoRenderer: @unchecked Sendable {
         pending.setOnDataAvailable(nil)
         pending.flush()
         pendingTrack = nil
-        pendingSwitchTimeout?.cancel()
-        pendingSwitchTimeout = nil
+        cancelSwitchTimeout()
         emitSwitchProgress(.aborted, track: pending)
         onTrackAborted?()
         onTrackAborted = nil
@@ -853,30 +977,31 @@ final class VideoRenderer: @unchecked Sendable {
 
     private func displaySampleBuffer(
         for sampleBuffer: CMSampleBuffer,
-        sourceTimestampUs: UInt64
-    ) -> (sampleBuffer: CMSampleBuffer, presentationTime: CMTime) {
+        sourceTimestampUs: UInt64,
+        offsetUs: Int64?
+    ) -> (sampleBuffer: CMSampleBuffer, presentationTime: CMTime, offsetUs: Int64?) {
         let sourceTime = CMTime(value: CMTimeValue(sourceTimestampUs), timescale: 1_000_000)
-        guard let timestampMapper,
-            let offset = timestampMapper.videoOffsetUs(thresholdUs: ptsCorrectionThresholdUs)
+        guard let offset = offsetUs
         else {
-            return (sampleBuffer, sourceTime)
+            return (sampleBuffer, sourceTime, nil)
         }
-        let correctedTimestampUs = timestampMapper.audioTimeUs(
+        let correctedTimestampUs = TimestampDomainMapper.audioTimeUs(
             videoTimeUs: sourceTimestampUs,
-            thresholdUs: ptsCorrectionThresholdUs)
-        guard correctedTimestampUs != sourceTimestampUs else { return (sampleBuffer, sourceTime) }
+            offsetUs: offset)
+        guard correctedTimestampUs != sourceTimestampUs else { return (sampleBuffer, sourceTime, nil) }
 
         guard
             let retimed = Self.copySampleBuffer(
                 sampleBuffer,
                 shiftingTimingByUs: offset)
         else {
-            return (sampleBuffer, sourceTime)
+            return (sampleBuffer, sourceTime, nil)
         }
 
         return (
             retimed,
-            CMTime(value: CMTimeValue(correctedTimestampUs), timescale: 1_000_000)
+            CMTime(value: CMTimeValue(correctedTimestampUs), timescale: 1_000_000),
+            offset
         )
     }
 
@@ -910,7 +1035,7 @@ final class VideoRenderer: @unchecked Sendable {
         return retimed
     }
 
-    private func doNotDisplaySample(_ sampleBuffer: CMSampleBuffer) {
+    private func setSampleAttachment(_ attachment: CFString, on sampleBuffer: CMSampleBuffer) {
         guard
             let attachments = CMSampleBufferGetSampleAttachmentsArray(
                 sampleBuffer, createIfNecessary: true)
@@ -919,7 +1044,7 @@ final class VideoRenderer: @unchecked Sendable {
         let dictPtr = CFArrayGetValueAtIndex(attachments, 0)
         let mutableDict = unsafeBitCast(dictPtr, to: CFMutableDictionary.self)
 
-        let key = Unmanaged.passUnretained(kCMSampleAttachmentKey_DoNotDisplay).toOpaque()
+        let key = Unmanaged.passUnretained(attachment).toOpaque()
         let value = Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
         CFDictionarySetValue(mutableDict, key, value)
     }

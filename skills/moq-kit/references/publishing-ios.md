@@ -43,7 +43,7 @@ The camera supports one preview plus publication simultaneously.
 `isEnabled` reports requested publication intent. Per-track states are `idle`
 (waiting for capture), `disabled`, `starting`, `active`, `failed(message)`, and terminal
 `stopped`. Await `setEnabled` for local encoder setup/teardown; `active` follows the
-first publishable output. Failure retains intent: `setEnabled(true)` retries, as does
+first successful frame write. Failure retains intent: `setEnabled(true)` retries, as does
 a new capture run. Calls on a terminal handle throw.
 
 To release this SDK's camera/microphone use, await capture `stop()`; mute and publication
@@ -74,7 +74,10 @@ try publisher.addVideoTrack(name: "front-camera", source: cameras.frontSource, c
 try publisher.addVideoTrack(name: "back-camera", source: cameras.backSource, config: videoConfig)
 ```
 
-Front and back are two separate sources → two video tracks. Multi-cam preview needs `AVCaptureVideoPreviewLayer(sessionWithNoConnection:)` with manually wired connections.
+Front and back are separate sources and publish as two video tracks. `cameras.stop()`
+stops frame delivery while retaining both publisher attachments. The same tracks resume
+when you call `try await cameras.start()` again. Multi-camera preview uses
+`AVCaptureVideoPreviewLayer(sessionWithNoConnection:)` with manually wired connections.
 
 ## Microphone and AVAudioSession
 
@@ -109,12 +112,22 @@ AudioEncoderConfig(codec: .opus, sampleRate: 48000, channels: 1, bitrate: 128_00
 
 Build codec pickers from `VideoEncoderConfig.supportedCodecs()` / `AudioEncoderConfig.supportedCodecs()`; check an exact config with `.isSupported` / `.unsupportedReason`. Video encode is H.264/H.265 only (no AV1); H.265 auto-selects Annex B NALU format, and concurrent H.265 encoders (multi-cam) are unreliable on many devices — default to H.264.
 
+`keyframeInterval` caps the time between keyframes in seconds. AAC and Opus track packet
+timestamps independently of the size of incoming PCM buffers. If the incoming PCM
+format changes, the encoder converts it to the configured output sample rate and
+channel count. Packet timing follows slow capture-clock drift gradually. Small input
+timestamp variations preserve partially encoded packets. A discontinuity greater
+than one packet duration reanchors timing to capture time.
+
 ## Custom sources
 
 Any `FrameSource` (class-bound, `Sendable`; a settable `var onFrame: (@Sendable (CMSampleBuffer) -> Bool)?`) works as a track source; `FrameRelay` is the ready-made bridge — call `relay.send(sampleBuffer)` with your own video or audio samples.
 
 - **The callback's `Bool` return is the stop signal.** `false` means the consumer is gone (the track stopped) — stop producing. Built-in captures remain explicitly app-owned; publication detaches the callback when disabled.
-- **Timestamps must be host-clock.** `Publisher` shares one `PublisherClock` across all its tracks and takes the epoch from the first frame of *any* track, so PTS from a private zero-based timeline drifts against a live mic or schedules video far ahead of the render clock. Stamp buffers with `CMClockGetTime(CMClockGetHostTimeClock())` — the domain `CameraCapture` and `MicrophoneCapture` already produce.
+- Use host-clock presentation timestamps. `Publisher` shares an epoch across all tracks
+  and establishes it on the first successful media or data write. Stamp your buffers
+  with `CMClockGetTime(CMClockGetHostTimeClock())` or preserve the original capture
+  timestamp if it already uses that clock.
 
 ## Permissions
 

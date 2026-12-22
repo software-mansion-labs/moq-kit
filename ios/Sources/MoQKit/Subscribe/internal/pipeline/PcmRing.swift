@@ -12,10 +12,9 @@ struct PcmRingPolicy: Sendable {
     ) {
         precondition(maxBytes > 0)
         precondition(maxFrames > 0)
-        precondition(maxDurationUs > 0)
         self.maxBytes = maxBytes
         self.maxFrames = maxFrames
-        self.maxDurationUs = maxDurationUs
+        self.maxDurationUs = max(1, maxDurationUs)
     }
 }
 
@@ -65,18 +64,9 @@ struct PcmRing {
     init(rate: Int, channels: Int, policy: PcmRingPolicy) {
         precondition(channels > 0, "invalid channels")
         precondition(rate > 0, "invalid sample rate")
-        let durationFrames = Int(ceil(
-            Double(rate) * Double(policy.maxDurationUs) / 1_000_000
-        ))
-        let byteFrames = Int(clamping: policy.maxBytes / UInt64(
-            channels * MemoryLayout<Float32>.size
-        ))
-        let samples = max(1, min(policy.maxFrames, durationFrames, byteFrames))
-        precondition(samples > 0, "empty buffer")
-
         self.rate = rate
         self.channels = channels
-        self.buffer = (0..<channels).map { _ in [Float32](repeating: 0, count: samples) }
+        self.buffer = Self.makeStorage(rate: rate, channels: channels, policy: policy)
         self.bufferLimits = BufferLimits(
             maxFrames: policy.maxFrames,
             maxBytes: policy.maxBytes,
@@ -157,41 +147,54 @@ struct PcmRing {
 
     // MARK: - Write / Read / Resize / Reset
 
-    /// Resize the buffer to match a new latency target. Preserves the most recent samples.
-    /// Triggers a stall to refill.
-    mutating func resize(policy: PcmRingPolicy) {
-        let durationFrames = Int(ceil(
-            Double(rate) * Double(policy.maxDurationUs) / 1_000_000
-        ))
+    static func makeStorage(rate: Int, channels: Int, policy: PcmRingPolicy) -> [[Float32]] {
+        let durationFrames = ceil(Double(rate) * Double(policy.maxDurationUs) / 1_000_000)
         let byteFrames = Int(clamping: policy.maxBytes / UInt64(
             channels * MemoryLayout<Float32>.size
         ))
-        let newCapacity = max(1, min(policy.maxFrames, durationFrames, byteFrames))
+        let frameLimit = min(policy.maxFrames, byteFrames)
+        let samples = max(1, durationFrames >= Double(frameLimit) ? frameLimit : Int(durationFrames))
+        return (0..<channels).map { _ in [Float32](repeating: 0, count: samples) }
+    }
+
+    /// Preserves the newest samples at their logical positions and refills to the new target.
+    mutating func resize(policy: PcmRingPolicy) {
+        var storage = Self.makeStorage(rate: rate, channels: channels, policy: policy)
+        resize(policy: policy, storage: &storage)
+    }
+
+    /// The caller can allocate the replacement and release the old storage outside its lock.
+    mutating func resize(policy: PcmRingPolicy, storage: inout [[Float32]]) {
+        let newCapacity = storage[0].count
         bufferLimits = BufferLimits(
             maxFrames: policy.maxFrames,
             maxBytes: policy.maxBytes,
             maxDurationUs: policy.maxDurationUs
         )
         guard newCapacity != capacity else { return }
-        precondition(newCapacity > 0, "empty buffer")
-
-        var newBuffer = (0..<channels).map { _ in [Float32](repeating: 0, count: newCapacity) }
 
         let samplesToKeep = min(length, newCapacity)
+        let copyStart = writeIndex - samplesToKeep
         if samplesToKeep > 0 {
-            let copyStart = writeIndex - samplesToKeep
+            let slot = copyStart % newCapacity
+            let firstChunk = min(samplesToKeep, newCapacity - slot)
             for channel in 0..<channels {
-                newBuffer[channel].withUnsafeMutableBufferPointer { dst in
+                storage[channel].withUnsafeMutableBufferPointer { dst in
                     ringRead(
-                        channel: channel, pos: copyStart, dst: dst.baseAddress!,
-                        count: samplesToKeep)
+                        channel: channel, pos: copyStart, dst: dst.baseAddress!.advanced(by: slot),
+                        count: firstChunk)
+                    if firstChunk < samplesToKeep {
+                        ringRead(
+                            channel: channel, pos: copyStart + firstChunk, dst: dst.baseAddress!,
+                            count: samplesToKeep - firstChunk)
+                    }
                 }
             }
         }
 
-        buffer = newBuffer
-        readIndex = writeIndex - samplesToKeep
-        stalled = true
+        swap(&buffer, &storage)
+        readIndex = copyStart
+        stalled = samplesToKeep < newCapacity
     }
 
     /// Write samples at the position determined by the timestamp.
@@ -203,6 +206,7 @@ struct PcmRing {
         channelData: UnsafePointer<UnsafeMutablePointer<Float32>>,
         frameCount: Int
     ) -> PcmWriteResult {
+        guard frameCount > 0 else { return PcmWriteResult(acceptedFrames: 0) }
         let framesBefore = length
         var start = Int(round(Double(timestampUs) / 1_000_000.0 * Double(rate)))
         var samples = frameCount
@@ -221,7 +225,7 @@ struct PcmRing {
 
         // Ignore samples that are too old (before the read index)
         let offset = readIndex - start
-        if offset > samples {
+        if offset >= samples {
             return PcmWriteResult(
                 acceptedFrames: 0,
                 rejectedOldFrames: samples,
@@ -241,36 +245,36 @@ struct PcmRing {
         let end = start + samples
         let peakFrames = max(length, end - readIndex)
 
-        // Check if we need to discard old samples to prevent overflow
-        let overflow = end - readIndex - buffer[0].count
-        if overflow >= 0 {
+        let overflow = max(0, end - readIndex - capacity)
+        if peakFrames >= capacity {
             stalled = false
-            discarded += overflow
             readIndex += overflow
         }
 
-        // Fill gaps with zeros if there's a discontinuity
-        if start > writeIndex {
-            let gapSize = min(start - writeIndex, buffer[0].count)
-            silenceFrames = gapSize
+        // Fill only the part of the gap that remains readable.
+        let gapStart = max(writeIndex, readIndex)
+        if start > gapStart {
+            silenceFrames = start - gapStart
             for channel in 0..<channels {
-                ringZero(channel: channel, pos: writeIndex, count: gapSize)
+                ringZero(channel: channel, pos: gapStart, count: silenceFrames)
             }
         }
 
-        // Write the actual samples
-        let srcOffset = frameCount - samples
+        // A single packet can exceed capacity. Copy only its newest readable suffix.
+        let copyStart = max(start, readIndex)
+        let copyCount = end - copyStart
+        let srcOffset = frameCount - copyCount
         for channel in 0..<channels {
             let src = UnsafePointer(channelData[channel])
-            ringCopy(channel: channel, pos: start, src: src.advanced(by: srcOffset), count: samples)
+            ringCopy(channel: channel, pos: copyStart, src: src.advanced(by: srcOffset), count: copyCount)
         }
 
         if end > writeIndex {
             writeIndex = end
         }
 
-        let rejectedOldFrames = max(0, discarded - max(0, overflow))
-        let evictedFrames = max(0, overflow)
+        let rejectedOldFrames = discarded
+        let evictedFrames = overflow
         return PcmWriteResult(
             acceptedFrames: samples,
             rejectedOldFrames: rejectedOldFrames,
@@ -314,35 +318,45 @@ struct PcmRing {
         )
     }
 
-    /// Reset all state, clearing the buffer and re-entering stalled mode.
+    /// With no more input, even a partial startup buffer is ready to play.
+    mutating func beginDrain() {
+        if length > 0 { stalled = false }
+    }
+
+    /// Reset all cursors and re-enter stalled mode.
     mutating func reset() {
         writeIndex = 0
         readIndex = 0
         stalled = true
-        for channel in 0..<channels {
-            buffer[channel].withUnsafeMutableBufferPointer { buf in
-                buf.baseAddress!.initialize(repeating: 0, count: buf.count)
-            }
-        }
     }
 
     /// Read up to `frameCount` samples into the provided output arrays. Returns how many samples were read.
     /// Returns 0 while stalled.
     mutating func read(into output: inout [[Float32]], frameCount: Int) -> Int {
         precondition(output.count == channels, "wrong number of channels")
-        guard !stalled else { return 0 }
-
-        let samples = min(writeIndex - readIndex, frameCount)
+        let samples = readableFrames(upTo: frameCount)
         guard samples > 0 else { return 0 }
-
         for channel in 0..<channels {
             precondition(output[channel].count >= samples, "output buffer too small")
             output[channel].withUnsafeMutableBufferPointer { dst in
                 ringRead(channel: channel, pos: readIndex, dst: dst.baseAddress!, count: samples)
             }
         }
-
         readIndex += samples
         return samples
+    }
+
+    mutating func read(frameCount: Int, channelPointer: (Int) -> UnsafeMutablePointer<Float32>) -> Int {
+        let samples = readableFrames(upTo: frameCount)
+        guard samples > 0 else { return 0 }
+        for channel in 0..<channels {
+            ringRead(channel: channel, pos: readIndex, dst: channelPointer(channel), count: samples)
+        }
+        readIndex += samples
+        return samples
+    }
+
+    private func readableFrames(upTo frameCount: Int) -> Int {
+        stalled ? 0 : min(length, frameCount)
     }
 }

@@ -83,7 +83,7 @@ public final class MultiCameraCapture: NSObject, @unchecked Sendable {
         }
     }
 
-    /// Stops multi-camera capture and detaches active frame consumers.
+    /// Stops multi-camera capture. Attached publication tracks resume when capture restarts.
     public func stop() {
         queue.async { [self] in
             if isRunning {
@@ -91,8 +91,6 @@ public final class MultiCameraCapture: NSObject, @unchecked Sendable {
                 isRunning = false
             }
         }
-        frontSource.onFrame = nil
-        backSource.onFrame = nil
     }
 
     private func configureSession() throws {
@@ -308,13 +306,9 @@ extension MultiCameraCapture: AVCaptureVideoDataOutputSampleBufferDelegate {
         from connection: AVCaptureConnection
     ) {
         if output === frontOutput {
-            if !frontSource.send(sampleBuffer) {
-                frontSource.onFrame = nil
-            }
+            frontSource.sendAndDetachOnRejection(sampleBuffer)
         } else if output === backOutput {
-            if !backSource.send(sampleBuffer) {
-                backSource.onFrame = nil
-            }
+            backSource.sendAndDetachOnRejection(sampleBuffer)
         }
     }
 }

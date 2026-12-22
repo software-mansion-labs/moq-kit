@@ -26,8 +26,7 @@ enum VideoFrameInsertOutcome {
 /// Owns the bounded `FrameBuffer`, `TrackTimeline`, and `VideoFrameProcessor` for one rendition.
 ///
 /// Thread-safe: all mutable state (buffer + callback) is guarded by `lock`.
-/// The `insert` / `dequeue` / `peekFront` path is called from different threads
-/// (ingest task vs. `enqueueQueue`) so all public methods take the lock.
+/// The playback queue owns admission and drain. Snapshot readers can run concurrently.
 ///
 /// `onDataAvailable` is fired **outside** the lock to avoid potential deadlocks
 /// with callers that re-enter under the same lock.
@@ -45,9 +44,6 @@ final class VideoRendererTrack: @unchecked Sendable {
 
     struct DequeueResult {
         let entry: Entry
-        let playable: Bool
-        let playheadUs: Int64?
-        let targetPlaybackUs: Int64?
         let depthBefore: BufferDepth
         let depthAfter: BufferDepth
     }
@@ -61,6 +57,9 @@ final class VideoRendererTrack: @unchecked Sendable {
     private var buffer: FrameBuffer<VideoRendererSample>
     private var mode: State = .buffering
     private var targetBufferingUs: UInt64
+    private var bufferingStartedUs: UInt64?
+    private var latestSubmittedSourceUs: UInt64?
+    private var latestImmediateSourceUs: UInt64?
     private let lock = UnfairLock()
     private var onDataAvailable: (() -> Void)?
 
@@ -76,10 +75,15 @@ final class VideoRendererTrack: @unchecked Sendable {
         self.timeline = TrackTimeline(
             policy: TimelinePolicy(
                 targetLatencyUs: Int64(clamping: targetBuffering.microsecondsUInt64Clamped)
-            )
+            ),
+            preserveDecodeDependencies: true,
+            allowsForwardGaps: true,
+            liveEdgeWindowUs: 1_000_000
         )
         let admissionPolicy = PipelinePolicies.admission
-        self.buffer = FrameBuffer<VideoRendererSample>(policy: admissionPolicy)
+        self.buffer = FrameBuffer<VideoRendererSample>(
+            policy: admissionPolicy, preserveInputOrder: true
+        )
         self.bufferLimits = BufferLimits(
             maxFrames: admissionPolicy.maxFrames,
             maxBytes: admissionPolicy.maxBytes,
@@ -88,7 +92,7 @@ final class VideoRendererTrack: @unchecked Sendable {
         self.targetBufferingUs = targetBuffering.microsecondsUInt64Clamped
     }
 
-    // MARK: - Insertion (called from ingest task)
+    // MARK: - Insertion (called on the playback queue)
 
     /// Process a raw frame payload through the `VideoFrameProcessor` and insert the result
     /// into the frame buffer.
@@ -137,11 +141,14 @@ final class VideoRendererTrack: @unchecked Sendable {
                         return false
                     }
                 )
-                let wasEmpty = buffer.depth().frames == 1
+                let wasEmpty = depthBefore.frames == 0
+                if wasEmpty, mode == .buffering {
+                    bufferingStartedUs = DispatchTime.now().uptimeNanoseconds / 1_000
+                }
                 let becamePlayable = updateBufferingStateIfReady()
                 let pendingKeyframe = mode == .pending && keyframe
 
-                notify = (becamePlayable || (wasEmpty && mode == .playing) || pendingKeyframe)
+                notify = (becamePlayable || (wasEmpty && mode != .pending) || pendingKeyframe)
                     ? onDataAvailable
                     : nil
             } catch {
@@ -163,21 +170,64 @@ final class VideoRendererTrack: @unchecked Sendable {
         }
     }
 
-    /// Dequeue the oldest entry with the state used for its playback decision.
-    func dequeue() -> DequeueResult? {
+    /// Snapshot the frame and its buffered cadence together.
+    func frontForScheduling() -> (
+        entry: Entry, intervalUs: UInt64?, sourceOrder: VideoDrainPolicy.SourceOrder
+    )? {
         lock.withLock {
-            guard mode == .playing else {
-                return nil
+            guard mode == .playing, let frame = buffer.peekFront() else { return nil }
+            let timestampUs = UInt64(frame.timestampUs)
+            let sourceOrder: VideoDrainPolicy.SourceOrder
+            if timestampUs == latestSubmittedSourceUs
+                || latestImmediateSourceUs.map({ timestampUs <= $0 }) == true {
+                sourceOrder = .obsolete
+            } else if let latestSubmittedSourceUs, timestampUs < latestSubmittedSourceUs {
+                sourceOrder = .reordered
+            } else {
+                sourceOrder = .advancing
             }
+            return (
+                Entry(timestampUs: timestampUs, item: frame.payload),
+                buffer.frontFrameIntervalUs.map(UInt64.init),
+                sourceOrder
+            )
+        }
+    }
+
+    func recordSubmittedSource(_ timestampUs: UInt64, immediate: Bool) {
+        lock.withLock {
+            latestSubmittedSourceUs = max(latestSubmittedSourceUs ?? 0, timestampUs)
+            if immediate {
+                latestImmediateSourceUs = max(latestImmediateSourceUs ?? 0, timestampUs)
+            }
+        }
+    }
+
+    /// Sparse tracks can begin on a single picture once the wall-clock buffer fills.
+    func prepareForDrain(nowUs: UInt64) -> UInt64? {
+        lock.withLock {
+            guard mode == .buffering, buffer.peekFront() != nil else { return nil }
+            let startedUs = bufferingStartedUs ?? nowUs
+            let bufferedForUs = nowUs >= startedUs ? nowUs - startedUs : 0
+            let delayUs = VideoDrainPolicy.startupDelayUs(
+                targetUs: targetBufferingUs, bufferedForUs: bufferedForUs
+            )
+            guard delayUs == 0 else { return delayUs }
+            mode = .playing
+            return nil
+        }
+    }
+
+    /// Revalidate the front before committing a decision based on its timing.
+    func dequeue(expected: Entry) -> DequeueResult? {
+        lock.withLock {
+            guard mode == .playing, let front = buffer.peekFront(),
+                front.payload.sampleBuffer === expected.item.sampleBuffer
+            else { return nil }
             let depthBefore = buffer.depth()
             guard let frame = buffer.removeFront() else { return nil }
-            let playback = timeline.playbackSnapshot()
-            let playable = playback.targetPlaybackUs.map { frame.timestampUs >= $0 } ?? true
             return DequeueResult(
                 entry: Entry(timestampUs: UInt64(frame.timestampUs), item: frame.payload),
-                playable: playable,
-                playheadUs: playback.playheadUs,
-                targetPlaybackUs: playback.targetPlaybackUs,
                 depthBefore: depthBefore,
                 depthAfter: buffer.depth()
             )
@@ -240,6 +290,9 @@ final class VideoRendererTrack: @unchecked Sendable {
         lock.withLock {
             _ = buffer.reset(epoch: trackEpoch)
             mode = .buffering
+            bufferingStartedUs = nil
+            latestSubmittedSourceUs = nil
+            latestImmediateSourceUs = nil
         }
     }
 
@@ -267,19 +320,31 @@ final class VideoRendererTrack: @unchecked Sendable {
         lock.withLock { .microsecondsClamped(targetBufferingUs) }
     }
 
-    func targetPlaybackPTS() -> UInt64? {
-        guard let target = timeline.targetPlaybackUs(), target >= 0 else { return nil }
-        return UInt64(target)
-    }
-
-    var frontFrameIntervalUs: UInt64? {
-        lock.withLock { buffer.frontFrameIntervalUs.map(UInt64.init) }
+    func bufferedTargetUs(starting: Bool) -> UInt64? {
+        let projectedUs = timeline.targetPlaybackUs().map(UInt64.init)
+        return lock.withLock {
+            guard let front = buffer.peekFront(), let end = buffer.lastTimestampUs else {
+                return nil
+            }
+            return VideoDrainPolicy.bufferedTarget(
+                projectedUs: projectedUs,
+                frontUs: UInt64(front.timestampUs),
+                bufferedEndUs: UInt64(end),
+                starting: starting
+            )
+        }
     }
 
     private func updateBufferingStateIfReady() -> Bool {
         guard mode == .buffering else { return false }
         let depth = buffer.depth()
-        guard depth.frames >= 2, depth.durationUs >= targetBufferingUs else { return false }
+        guard VideoDrainPolicy.canStart(
+            frameCount: depth.frames,
+            bufferedDurationUs: depth.durationUs,
+            targetUs: targetBufferingUs,
+            nextFrameIntervalUs: buffer.lastFrameIntervalUs.map(UInt64.init),
+            durationLimitUs: bufferLimits.maxDurationUs
+        ) else { return false }
         mode = .playing
         return true
     }

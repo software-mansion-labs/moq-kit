@@ -2,16 +2,8 @@ import CoreMedia
 import Foundation
 import Moq
 
-/// Common interface for codec-specific audio encoders.
-protocol AudioEncoding {
-    func encode(_ sampleBuffer: CMSampleBuffer) throws -> [EncodedAudioFrame]
-    func buildInitData() -> Data
-    func stop()
-}
-
-/// Coordinates audio encoding by delegating to a codec-specific encoder (AAC or Opus).
 final class AudioEncoder: @unchecked Sendable {
-    private var encoder: AudioEncoding?
+    private var encoder: AudioPacketEncoder?
     private var handler: ((EncodedAudioFrame) -> Void)?
     private var sentInitData = false
     private var onError: (Error) -> Void = { _ in }
@@ -27,12 +19,7 @@ final class AudioEncoder: @unchecked Sendable {
         self.onError = onError
         sentInitData = false
 
-        switch config.codec {
-        case .aac:
-            encoder = AACEncoder(config: config)
-        case .opus:
-            encoder = OpusEncoder(config: config)
-        }
+        encoder = AudioPacketEncoder(config: config)
     }
 
     func encode(_ sampleBuffer: CMSampleBuffer) {

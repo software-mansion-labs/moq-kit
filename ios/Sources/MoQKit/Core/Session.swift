@@ -65,7 +65,7 @@ public enum SessionState: Sendable, Equatable {
 /// ```swift
 /// let session = Session(url: "https://relay.example.com/moq")
 /// try await session.connect()
-/// let subscription = try session.subscribe()
+/// let subscription = try await session.subscribe()
 ///
 /// for await broadcast in subscription.broadcasts {
 ///     for await catalog in broadcast.catalogs() {
@@ -90,7 +90,7 @@ public enum SessionState: Sendable, Equatable {
 /// ```swift
 /// let session = Session(url: "https://relay.example.com/moq")
 /// try await session.connect()
-/// try session.publish(path: "live/my-stream", publisher: publisher)
+/// try await session.publish(path: "live/my-stream", publisher: publisher)
 /// try await publisher.start()
 /// ```
 public actor Session {
@@ -106,7 +106,7 @@ public actor Session {
     private var currentState: SessionState = .idle
 
     // Pipeline objects
-    private var client: Moq.Client?
+    private var cancelDial: (@Sendable () -> Void)?
     private var consumeOrigin: Moq.OriginProducer?
     private var publishOrigin: Moq.OriginProducer?
     private var moqSession: Moq.Session?
@@ -143,6 +143,28 @@ public actor Session {
     /// - Throws: ``SessionError/alreadyClosed`` if the session has already been closed.
     /// - Throws: ``SessionError/connectionFailed(_:)`` if the transport handshake fails.
     public func connect() async throws {
+        try await connect { publishOrigin, consumeOrigin, url in
+            let client = try Moq.Client(
+                tls: Moq.ClientTls(systemRoots: true), once: true,
+                publish: publishOrigin, consume: consumeOrigin
+            )
+            return Dial(
+                connect: { try await client.connect(to: url) },
+                cancel: { client.cancel() }
+            )
+        }
+    }
+
+    struct Dial: Sendable {
+        // An in-process dial can acknowledge the connection without a QUIC session.
+        let connect: @Sendable () async throws -> Moq.Session?
+        let cancel: @Sendable () -> Void
+    }
+
+    func connect(
+        makeDial: @Sendable (Moq.OriginProducer, Moq.OriginProducer, String) throws -> Dial
+    ) async throws {
+        try Task.checkCancellation()
         guard currentState == .idle else {
             if currentState == .closed { throw SessionError.alreadyClosed }
             throw SessionError.alreadyConnected
@@ -159,18 +181,25 @@ public actor Session {
             let publishOrigin = Moq.OriginProducer()
             self.publishOrigin = publishOrigin
 
-            let client = try Moq.Client(
-                tls: Moq.ClientTls(systemRoots: true), once: true,
-                publish: publishOrigin, consume: consumeOrigin)
-            self.client = client
+            let dial = try makeDial(publishOrigin, consumeOrigin, url)
+            cancelDial = dial.cancel
 
             // 2. Connect session
-            let session = try await client.connect(to: url)
-            self.moqSession = session
-            receiveBandwidth = session.recvBandwidth()
+            let session = try await withTaskCancellationHandler {
+                try await dial.connect()
+            } onCancel: {
+                dial.cancel()
+            }
+            guard currentState == .connecting, !Task.isCancelled else {
+                session?.cancel(code: 0)
+                throw CancellationError()
+            }
+            moqSession = session
+            receiveBandwidth = session?.recvBandwidth()
 
             // 3. Connection established
             transition(to: .connected)
+            guard let session else { return }
 
             // 4. Monitor session lifetime
             sessionMonitorTask = Task { [weak self] in
@@ -186,23 +215,18 @@ public actor Session {
                 await self.handleSessionEnded(error: nil)
             }
 
-        } catch let error as MoqError {
-            let sessionError = SessionError.connectionFailed(error.moqKitMessage)
+        } catch {
+            if Task.isCancelled || error is CancellationError {
+                await close()
+                throw CancellationError()
+            }
+            guard currentState == .connecting else { throw SessionError.alreadyClosed }
+            let sessionError = (error as? SessionError)
+                ?? .connectionFailed((error as? MoqError)?.moqKitMessage ?? error.localizedDescription)
             KitLogger.session.error("Connection failed: \(sessionError)")
             transition(to: .error(sessionError))
             await tearDown()
             throw sessionError
-        } catch let error as SessionError {
-            KitLogger.session.error("Connection failed: \(error)")
-            transition(to: .error(error))
-            await tearDown()
-            throw error
-        } catch {
-            let sessionError = SessionError.connectionFailed(error.localizedDescription)
-            KitLogger.session.error("Connection failed: \(sessionError)")
-            transition(to: .error(sessionError))
-            await tearDown()
-            throw error
         }
     }
 
@@ -274,6 +298,10 @@ public actor Session {
         guard let publishOrigin else {
             throw SessionError.invalidConfiguration("Publish origin not available")
         }
+        if let existing = activePublishers[path],
+           PublishControl.sync({ existing.broadcast != nil }) {
+            throw SessionError.invalidConfiguration("A publisher is already active at \(path)")
+        }
         KitLogger.publish.debug("Publishing broadcast at path: \(path)")
         let route = try publishOrigin.route(path: path, hidden: true)
         do {
@@ -290,9 +318,12 @@ public actor Session {
     /// If a publisher is registered for that path, this calls ``Publisher/stop()`` and
     /// removes it from the session. Other subscriptions and publish paths continue running.
     public func unpublish(path: String) async {
-        guard let publisher = activePublishers.removeValue(forKey: path) else { return }
+        guard let publisher = activePublishers[path] else { return }
         KitLogger.publish.debug("Unpublishing broadcast at path: \(path)")
         await publisher.stop()
+        if activePublishers[path] === publisher {
+            activePublishers[path] = nil
+        }
     }
 
     /// Closes the relay connection and releases all resources.
@@ -326,7 +357,7 @@ public actor Session {
 
         receiveBandwidth?.cancel()
         moqSession?.cancel(code: 0)
-        client?.cancel()
+        cancelDial?()
         stateContinuation.finish()
     }
 
@@ -345,6 +376,7 @@ public actor Session {
     }
 
     private func handleSessionEnded(error: Error?) async {
+        guard currentState == .connected else { return }
         if let error {
             KitLogger.session.warning("Session ended with error: \(error)")
             transition(
@@ -381,8 +413,8 @@ public actor Session {
         moqSession?.cancel(code: 0)
         moqSession = nil
 
-        client?.cancel()
-        client = nil
+        cancelDial?()
+        cancelDial = nil
 
         consumeOrigin = nil
         publishOrigin = nil

@@ -155,16 +155,21 @@ struct PlaybackSampleStats {
         }
     }
 
+    mutating func onMediaFrame(kind: MediaFrameKind, frame: MediaFrame, now: UInt64) {
+        onMediaFrame(kind: kind, ptsUs: frame.timestampUs, bytes: frame.payload.count, now: now)
+    }
+
     mutating func onMediaFrame(
         kind: MediaFrameKind,
-        frame: MediaFrame,
+        ptsUs: UInt64,
+        bytes: Int,
         now: UInt64
     ) {
         byteWindows.update(kind) { window in
-            window.record(bytes: frame.payload.count, now: now)
+            window.record(bytes: bytes, now: now)
         }
         arrivals.update(kind) { state in
-            Self.recordArrival(frame: frame, now: now, state: &state)
+            Self.recordArrival(ptsUs: ptsUs, now: now, state: &state)
         }
     }
 
@@ -190,23 +195,23 @@ struct PlaybackSampleStats {
     }
 
     private static func recordArrival(
-        frame: MediaFrame,
+        ptsUs: UInt64,
         now: UInt64,
         state: inout FrameArrivalState
     ) {
         state.frameTimestamps.append(now)
         state.intervals.prune(now: now)
 
-        if let highest = state.highestPtsUs, frame.timestampUs < highest {
+        if let highest = state.highestPtsUs, ptsUs < highest {
             state.outOfOrderCount += 1
-            let delta = Duration.microsecondsClamped(highest - frame.timestampUs)
+            let delta = Duration.microsecondsClamped(highest - ptsUs)
             state.maxOutOfOrderDelta = maxDuration(state.maxOutOfOrderDelta, delta)
         }
-        state.highestPtsUs = max(state.highestPtsUs ?? 0, frame.timestampUs)
+        state.highestPtsUs = max(state.highestPtsUs ?? 0, ptsUs)
 
         if let previousWallNs = state.lastWallNs, let previousPtsUs = state.lastPtsUs {
-            let isOutOfOrder = frame.timestampUs < previousPtsUs
-            let ptsDeltaUs = isOutOfOrder ? 0 : frame.timestampUs - previousPtsUs
+            let isOutOfOrder = ptsUs < previousPtsUs
+            let ptsDeltaUs = isOutOfOrder ? 0 : ptsUs - previousPtsUs
 
             let ptsDelta = Duration.microsecondsClamped(ptsDeltaUs)
             if !isOutOfOrder,
@@ -229,7 +234,7 @@ struct PlaybackSampleStats {
         }
 
         state.lastWallNs = now
-        state.lastPtsUs = frame.timestampUs
+        state.lastPtsUs = ptsUs
     }
 
     private func makeFrameArrivalStats(

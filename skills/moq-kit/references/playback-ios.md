@@ -6,11 +6,12 @@
 let session = Session(url: relayURL)            // actor — all calls await
 Task { for await state in session.state { … } } // .idle → .connecting → .connected; .error / .closed
 try await session.connect()
-// later: await session.close()                 // idempotent; session is dead afterwards
+// later: await session.close()                 // idempotent and terminal
 ```
 
-- `connect()` is one-shot: reconnecting means a **new** `Session` (throws `SessionError.alreadyConnected`/`alreadyClosed` on reuse). Guard stale async completions across reconnects with a connection token (compare a `UUID` captured before each await).
-- Transport failures surface as state (`.error(SessionError)`), not as exceptions from playback calls.
+- Use one `connect()` per session. A second call while connecting or connected throws `SessionError.alreadyConnected`. Once closed, it throws `SessionError.alreadyClosed`. Use a fresh session to reconnect.
+- Closing during a pending dial cancels the dial and prevents a late result from reopening the session. Cancelling an in-flight `connect()` closes the session and throws `CancellationError`. Concurrent `close()` calls await the same cleanup.
+- A failed handshake throws and emits `.error(SessionError)`. Observe `state` for later transport failures and closure. Guard app-owned state across reconnects with a token for the current session.
 
 ## Broadcast discovery
 
@@ -42,9 +43,14 @@ let player = try Player(catalog: catalog, videoTrackName: video, audioTrackName:
 try await player.play()
 ```
 
-- At least one of `videoTrackName`/`audioTrackName` is required; unknown names throw at init.
-- Controls: `pause()` (resumes from live on next `play()`), `stopAll(reason:)` (terminal), `switchTrack(to:)` (video rendition; seamless when both are active), `switchAudioTrack(to:)`, `updateTargetLatency(_:)` (live), `setVolume` / `audioVolume` (clamped 0–1).
-- Audio plays via `AVAudioEngine` through the system output. The SDK never configures `AVAudioSession` (its docs claim none is needed) — set a `.playback`-capable category yourself or the mute switch can silence playback.
+- Select at least one valid track name. `play()` returns after local setup. Observe events for first playback and asynchronous media errors.
+- `await player.pause()` releases subscriptions and the next `play()` resumes at live. `await player.stopAll()` releases playback resources while keeping selections and observers for another `play()`. `await player.close()` is terminal and idempotent. It finishes diagnostics and future `play()` or track switches throw `.alreadyClosed`.
+- `targetBuffering` defaults to 100 ms. Initialization and live changes via `updateTargetLatency(_:)` clamp the target to 1 ms through 5 s. A change can briefly refill audio. Consumers sharing a track still use the first subscriber's upstream buffering.
+- Audio drives the playhead during temporary audio starvation. If audio setup fails or the audio subscription ends while video can continue, the player clears the audio selection and uses the video clock. The video layer stays attached.
+- Opus packet duration can vary. If the native decoder withholds exactly 2.5 ms on the first packet, MoQKit prepends that duration of silence to the first PCM buffer. This also applies to `AudioDataStream` after decoder creation.
+- During an audio interruption, automatic playback resumes if iOS supplies the resume hint within five seconds. Otherwise the player reports audio loss. Video continues if available. Retain the selected audio track name so a user action can restore it via `try await player.switchAudioTrack(to: name)`. For audio-only playback, wait for `playbackEnd` and call `try await player.play()` on user request.
+- `switchTrack(to:)` keeps the current video rendition until the new rendition starts rendering. A timed-out switch leaves the current rendition selected. `switchAudioTrack(to:)` switches in place when sample rate and channel count match. Buffered PCM remains available until the first replacement packet arrives. Switching to or from `nil`, or switching to a different audio format, can restart playback. At least one track must stay selected.
+- `setVolume(_:)` and `audioVolume` accept values clamped to 0 through 1. Audio plays through `AVAudioEngine`. Configure and activate an appropriate `AVAudioSession` in the app.
 
 ## Rendering video
 
@@ -90,6 +96,6 @@ Both `subscribeEvents` and `subscribeStats` return a `PlayerEventSubscription` t
 1. Create `Session` → observe state → `connect()`.
 2. `subscribe(prefix)` → per broadcast, observe `catalogs()`; catalog stream ending = broadcast offline.
 3. On the main actor: create `Player` → subscribe events → attach `videoLayer` → `play()`.
-4. Teardown in order: cancel observation tasks → `await player.stopAll()` → cancel the broadcast subscription → `await session.close()`.
+4. Teardown in order: cancel observation tasks → `await player.close()` → cancel the broadcast subscription → `await session.close()`.
 
 Keep strong references throughout: `Session`, `BroadcastSubscription`, `Player`, and every `PlayerEventSubscription`; the `Task` handles driving `for await` loops are the lifetime of those streams.

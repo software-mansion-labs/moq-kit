@@ -205,7 +205,7 @@ import MoQKit
 let session = Session(url: "http://localhost:4443/anon")
 try await session.connect()
 
-let subscription = try session.subscribe(prefix: "live")
+let subscription = try await session.subscribe(prefix: "live")
 
 for await broadcast in subscription.broadcasts {
     for await catalog in broadcast.catalogs() {
@@ -236,6 +236,27 @@ for await broadcast in subscription.broadcasts {
     }
 }
 ```
+
+A Swift `Session` connects once. Await `session.close()` to cancel a pending connect, end
+discovery and publication, and finish the state stream. Use a fresh session to reconnect.
+
+On iOS, `pause()` releases track subscriptions and the next `play()` starts at live.
+`stopAll()` releases playback resources while retaining selections and observers for
+reuse. Await `player.close()` when finished with the player. It ends playback, finishes
+diagnostics, and makes the player terminal.
+
+The iOS buffering target defaults to 100 ms and is clamped to 1 ms through 5 s, including
+when changed with `updateTargetLatency(_:)`. Audio drives the playhead through temporary
+audio gaps. If audio ends while video can continue, video takes over the clock. A video
+rendition switch keeps the current rendition until the new one can render. Audio
+renditions with matching sample rates and channel counts can switch in place. Buffered
+audio remains playable while the replacement track starts.
+
+During an iOS audio interruption, playback waits up to five seconds for permission
+to resume automatically. If the interruption ends without a resume hint or the wait
+expires, video continues without audio. To restore sound after user action, call
+`try await player.switchAudioTrack(to: audioTrackName)`. For audio-only playback,
+call `try await player.play()` after playback ends.
 
 `Player.diagnostics()` creates a bounded stream per call. Slow consumers receive the
 newest events without blocking playback. Use it for typed drop, discontinuity, buffering,
@@ -298,11 +319,11 @@ silence while keeping capture and publication active. Audio/video registration r
 a `PublishedMediaTrack`: await `setEnabled(false)` to release its encoder and remove
 its catalog entry while camera preview continues. Await capture `stop()` to release
 hardware and suspend preview; `start()` resumes the same capture and any enabled track.
-Enabling publication never starts capture. Both controls are async/suspend.
+Enabling publication never starts capture. Both controls are async.
 
 Capture `close()`, track `stop()`, and publisher `stop()` are terminal. A publisher with
-no active media remains open. Capture restart republishes under fresh wire track names,
-so players must follow catalog updates. One camera/microphone supports one publication
+no active media remains open. Restarting a camera or microphone republishes under fresh
+wire track names, so players must follow catalog updates. One camera/microphone supports one publication
 attachment, and a camera supports one native preview alongside it.
 
 ### Publish front and back cameras in Swift
@@ -338,6 +359,11 @@ try await publisher.start()
 // cameras.stop()
 // await session.close()
 ```
+
+`cameras.stop()` pauses frame delivery and retains its publisher attachments. Calling
+`try await cameras.start()` again resumes delivery on those tracks. In-app `ScreenCapture`
+also retains attachments across `await screen.stop()` and `try await screen.start()`.
+`VideoEncoderConfig.keyframeInterval` sets the maximum interval in seconds.
 
 ### Play a broadcast in Kotlin
 

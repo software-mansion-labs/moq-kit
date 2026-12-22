@@ -1,4 +1,5 @@
 import AVFoundation
+import Atomics
 import CoreMedia
 import Foundation
 
@@ -26,8 +27,8 @@ enum MediaClockTime {
 /// Abstraction over a Core Media-backed playback clock.
 ///
 /// Two concrete clocks share this interface:
-/// - ``AudioDrivenClock`` (`isVideoDriven == false`): the audio renderer drives the timeline by
-///   updating the clock from its render callback. Used whenever audio is present.
+/// - ``AudioDrivenClock`` follows the audio callback until terminal audio loss.
+///   The video renderer then takes over the same timebase.
 /// - ``VideoDrivenClock`` (`isVideoDriven == true`): the video renderer drives the
 ///   timeline itself. Used for video-only playback.
 ///
@@ -49,6 +50,7 @@ protocol MediaPlaybackClock: AnyObject, Sendable {
 /// Shared playback clock.
 final class AudioDrivenClock: MediaPlaybackClock, @unchecked Sendable {
     private let cmTimebase: CMTimebase
+    private let videoDriven = ManagedAtomic(false)
 
     convenience init() throws {
         var tb: CMTimebase?
@@ -106,7 +108,21 @@ final class AudioDrivenClock: MediaPlaybackClock, @unchecked Sendable {
         MediaClockTime.timestampUs(from: currentTime())
     }
 
-    var isVideoDriven: Bool { false }
+    func takeOverForVideo() {
+        videoDriven.store(true, ordering: .releasing)
+    }
+
+    func anchorAudio(timestampUs: UInt64, at hostTime: CMTime) {
+        guard !isVideoDriven else { return }
+        CMTimebaseSetRateAndAnchorTime(
+            cmTimebase,
+            rate: 1,
+            anchorTime: MediaClockTime.cmTime(timestampUs: timestampUs),
+            immediateSourceTime: hostTime
+        )
+    }
+
+    var isVideoDriven: Bool { videoDriven.load(ordering: .acquiring) }
 }
 
 // MARK: - VideoDrivenClock

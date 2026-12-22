@@ -14,6 +14,12 @@ try publisher.addAudioTrack(name: "screen-audio", source: screen.audioSource)
 // … session.publish + publisher.start() as usual; later: await screen.stop()
 ```
 
+Call `await screen.stop()` to stop frame delivery while leaving the publisher tracks
+attached. Calling `try await screen.start()` again resumes delivery on those tracks.
+If ReplayKit reports a terminal capture error, the same `ScreenCapture` can start
+again without an intervening `stop()`.
+Await `publisher.stop()` to end the publication.
+
 ## ReplayKit Broadcast Upload Extension (full-device)
 
 The extension runs out-of-process and opens its **own** relay connection; the host app hands it the relay URL and path through App Group `UserDefaults`.
@@ -32,7 +38,7 @@ final class SampleHandler: MoQReplayKitBroadcastSampleHandler {
 }
 ```
 
-`MoQReplayKitBroadcastSampleHandler` reads the descriptor, runs a `ReplayKitBroadcastPipeline` (connect → publish → encode screen/app-audio/mic samples), and handles pause/resume/finish. Override `makeReplayKitBroadcastConfiguration(setupInfo:)` to customize track names or encoder configs (`ReplayKitBroadcastConfiguration`: `videoTrackName = "screen"`, `appAudioTrackName = "screen-audio"`, `micAudioTrackName = nil` by default).
+`MoQReplayKitBroadcastSampleHandler` reads the descriptor, runs a `ReplayKitBroadcastPipeline` (connect → publish → encode screen/app-audio/mic samples), and handles pause, resume, and finish. Finishing during startup cancels startup and waits for cleanup before invoking `replayKitDidStopPublishing()`. Override `makeReplayKitBroadcastConfiguration(setupInfo:)` to customize track names or encoder configs (`ReplayKitBroadcastConfiguration`: `videoTrackName = "screen"`, `appAudioTrackName = "screen-audio"`, `micAudioTrackName = nil` by default).
 
 Host app — write the descriptor **before** the user starts the broadcast, then show the system picker:
 

@@ -7,10 +7,10 @@ import CoreMedia
 ///
 /// Obtain the current snapshot via ``Player/stats``.
 public struct PlaybackStats: Sendable {
-    /// Estimated end-to-end audio latency (wall-clock delay from sender to speaker).
+    /// Estimated distance from the audio live edge to the playback clock.
     /// `nil` when no audio track is active.
     public let audioLatency: Duration?
-    /// Estimated end-to-end video latency.
+    /// Estimated distance from the video live edge to the playback clock.
     /// `nil` when no video track is active.
     public let videoLatency: Duration?
 
@@ -164,7 +164,7 @@ public struct TrackSwitch: Sendable {
 /// - Video frames are rendered into ``videoLayer`` — an `AVSampleBufferDisplayLayer` you can
 ///   embed in any `UIView` or `CALayer` hierarchy.
 /// - Audio frames are decoded to PCM and played through `AVAudioEngine` using the system's
-///   default audio output. No additional audio session configuration is required.
+///   default audio output. The host app configures its audio session for the desired output behavior.
 ///
 /// ```swift
 /// let videoTrack = catalog.playableVideoTracks.first?.name
@@ -187,6 +187,7 @@ public final class Player {
     /// Add this layer to your view hierarchy before calling ``play()``.
     public let videoLayer: AVSampleBufferDisplayLayer
     private let catalog: Catalog
+    private let mediaSource: any PlaybackSource
     private var selectedVideoTrack: VideoTrackInfo?
     private var selectedAudioTrack: AudioTrackInfo?
     private var targetBuffering: Duration
@@ -195,9 +196,11 @@ public final class Player {
     private let pipelineBus: PipelineBus
     private let tracker: PlaybackStatsTracker
 
-    private var playbackPipeline: PlaybackPipeline?
+    private var controller: PlaybackController?
     private var statsSamplingTask: Task<Void, Never>?
     private var isPaused = false
+    private var isClosed = false
+    private var hasOpenPlayback = false
 
     private var hasVideoTrack: Bool { selectedVideoTrack != nil }
 
@@ -211,20 +214,32 @@ public final class Player {
     ///   - audioTrackName: The selected audio track name, or `nil` to disable audio.
     ///   - targetBuffering: Target playback delay. Higher values improve
     ///     resilience to network jitter at the cost of increased end-to-end latency. Defaults
-    ///     to 100 ms. Can be adjusted live via ``updateTargetLatency(_:)``. If another
+    ///     to 100 ms and is clamped to 1 ms through 5 s. Can be adjusted live via ``updateTargetLatency(_:)``. If another
     ///     consumer already subscribed to a selected track from the same catalog source, the existing
     ///     shared media subscription's upstream latency is reused.
     ///   - volume: Initial per-player audio output volume, clamped to `0...1`.
     /// - Throws: ``SessionError/noTracksSelected`` if both media types are disabled.
     /// - Throws: ``SessionError/invalidConfiguration(_:)`` if a requested track name does
     ///   not exist in the catalog.
-    public init(
+    public convenience init(
         catalog: Catalog,
         videoTrackName: String? = nil,
         audioTrackName: String? = nil,
         targetBuffering: Duration = .milliseconds(100),
         volume: Float = 1.0
     ) throws {
+        try self.init(
+            catalog: catalog, videoTrackName: videoTrackName, audioTrackName: audioTrackName,
+            targetBuffering: targetBuffering, volume: volume, mediaSource: catalog.mediaSource
+        )
+    }
+
+    init(
+        catalog: Catalog, videoTrackName: String? = nil, audioTrackName: String? = nil,
+        targetBuffering: Duration = .milliseconds(100), volume: Float = 1,
+        mediaSource: any PlaybackSource
+    ) throws {
+        self.mediaSource = mediaSource
         let selection = try Self.resolveSelection(
             in: catalog,
             videoTrackName: videoTrackName,
@@ -234,7 +249,7 @@ public final class Player {
         self.catalog = catalog
         self.selectedVideoTrack = selection.videoTrack
         self.selectedAudioTrack = selection.audioTrack
-        self.targetBuffering = targetBuffering
+        self.targetBuffering = PlaybackCore.target(targetBuffering)
         self.storedAudioVolume = Self.clampedVolume(volume)
         self.videoLayer = AVSampleBufferDisplayLayer()
         let events = PlayerEventHub()
@@ -259,12 +274,13 @@ public final class Player {
     ///
     /// You can call this before playback starts or while playback is already running.
     public func setVolume(_ volume: Float) {
+        guard !isClosed else { return }
         let clamped = Self.clampedVolume(volume)
         storedAudioVolume = clamped
-        playbackPipeline?.setVolume(clamped)
+        controller?.setVolume(clamped)
     }
 
-    /// Adjusts the target playback delay without interrupting playback.
+    /// Adjusts local playback delay within 1 ms through 5 s. Audio may briefly refill.
     ///
     /// The change takes effect immediately on both the audio ring buffer and the video jitter
     /// buffer. Lowering the value reduces latency but increases the risk of stalls on lossy
@@ -272,8 +288,9 @@ public final class Player {
     ///
     /// - Parameter latency: New target buffering depth.
     public func updateTargetLatency(_ latency: Duration) {
-        targetBuffering = latency
-        playbackPipeline?.updateTargetLatency(latency)
+        guard !isClosed else { return }
+        targetBuffering = PlaybackCore.target(latency)
+        controller?.updateTargetLatency(targetBuffering)
     }
 
     /// A snapshot of current playback quality metrics.
@@ -296,7 +313,8 @@ public final class Player {
     public func subscribeEvents(
         _ listener: @escaping @MainActor @Sendable (PlayerEvent) -> Void
     ) -> PlayerEventSubscription {
-        events.subscribe(listener)
+        guard !isClosed else { return PlayerEventSubscription {} }
+        return events.subscribe(listener)
     }
 
     /// Subscribes to pushed ``PlaybackStats`` snapshots.
@@ -307,7 +325,8 @@ public final class Player {
     public func subscribeStats(
         _ listener: @escaping @MainActor @Sendable (PlaybackStats) -> Void
     ) -> PlayerEventSubscription {
-        tracker.subscribeStats(listener)
+        guard !isClosed else { return PlayerEventSubscription {} }
+        return tracker.subscribeStats(listener)
     }
 
     /// Returns a non-replayed stream of detailed media-pipeline diagnostics.
@@ -315,19 +334,22 @@ public final class Player {
     /// Each call creates an independent subscription that retains at most the newest
     /// 256 events. A slow diagnostics consumer therefore cannot block playback.
     public func diagnostics() -> AsyncStream<PipelineEvent> {
-        pipelineBus.events()
+        if isClosed { return AsyncStream { $0.finish() } }
+        return pipelineBus.events()
     }
 
     /// Subscribes to the selected tracks and begins decoding and rendering.
     ///
-    /// Call ``pause()`` to temporarily suspend rendering without releasing the track
-    /// subscriptions, or
-    /// ``Player/stopAll(reason:)`` to fully tear down.
-    /// Calling `play()` while the player is already running is a no-op.
+    /// Pause releases subscriptions. The next play resumes at live. A successful return
+    /// means local setup completed. Observe events for remote failures and first playback.
+    /// Calling `play()` while running is a no-op. After natural end, call it to subscribe again.
+    /// Terminal audio loss deselects audio while healthy video continues. Select audio again
+    /// with ``switchAudioTrack(to:)`` when it becomes available.
     ///
     /// - Throws: ``SessionError`` if a track subscription or renderer initialisation fails.
     public func play() async throws {
-        guard playbackPipeline == nil else {
+        guard !isClosed else { throw SessionError.alreadyClosed }
+        guard controller == nil else {
             KitLogger.player.debug("Ignoring play() because playback pipeline is already active for \(self.playbackLogDescription)")
             return
         }
@@ -340,7 +362,8 @@ public final class Player {
             rebufferKind: selectedAudioTrack != nil ? .audio : .video
         )
         let shouldEmitResume = isPaused
-        playbackPipeline = try makePlaybackPipeline()
+        controller = try makePlaybackController()
+        hasOpenPlayback = true
         if shouldEmitResume {
             events.emit(.playbackResume(sessionEvent))
         }
@@ -355,6 +378,7 @@ public final class Player {
     /// it will re-subscribe to the tracks and restart rendering from the current live
     /// position.
     public func pause() async {
+        guard !isClosed, controller != nil else { return }
         KitLogger.player.debug("Pausing real-time player for \(self.playbackLogDescription)")
         teardown(permanent: false, reason: "pause()")
         events.emit(.playbackPause(sessionEvent))
@@ -363,11 +387,23 @@ public final class Player {
 
     /// Stops playback, closes all track subscriptions, and releases all rendering resources.
     ///
-    /// The player cannot be reused after this call — create a new ``Player`` instance to
-    /// start playback again.
+    /// The player retains its selections and observers for a subsequent `play()`.
+    /// Use `close()` when the player will no longer be used.
     public func stopAll(reason: String = "caller requested stopAll") async {
+        guard !isClosed else { return }
         KitLogger.player.debug("Stopping real-time player for \(self.playbackLogDescription), reason=\(reason)")
         teardown(permanent: true, reason: reason)
+    }
+
+    /// Permanently releases playback resources and finishes diagnostics. Idempotent.
+    public func close() async {
+        guard !isClosed else { return }
+        isClosed = true
+        teardown(permanent: true, reason: "close()")
+        events.emit(.playerDestroy)
+        events.removeListeners()
+        tracker.removeStatsListeners()
+        pipelineBus.finish()
     }
 
     /// Switches to a different video rendition with minimal interruption.
@@ -384,6 +420,7 @@ public final class Player {
     ///   to disable video playback.
     /// - Throws: ``SessionError`` if subscribing to the new track fails.
     public func switchTrack(to trackName: String?) async throws {
+        guard !isClosed else { throw SessionError.alreadyClosed }
         let newTrack = try Self.resolveVideoTrack(named: trackName, in: catalog)
         guard newTrack?.name != selectedVideoTrack?.name else { return }
         guard newTrack != nil || selectedAudioTrack != nil else {
@@ -393,14 +430,14 @@ public final class Player {
 
         let wasVideoEnabled = selectedVideoTrack != nil
 
-        guard let playbackPipeline else {
+        guard let controller else {
             selectedVideoTrack = newTrack
             emitTrackSelect(kind: .video, trackName: newTrack?.name)
             return
         }
 
         if wasVideoEnabled, let newTrack {
-            let switchOutcome = try playbackPipeline.switchVideo(
+            let switchOutcome = try controller.switchVideo(
                 to: newTrack,
                 onAborted: { [weak self] activeTrackName in
                     self?.selectedVideoTrack = self?.catalog.videoTracks.first {
@@ -425,9 +462,8 @@ public final class Player {
 
     /// Switches to a different audio rendition with minimal interruption.
     ///
-    /// When both the current and new selections are active audio tracks, MoQKit changes
-    /// over in place. Switching audio on from `nil`, or turning it off, may require a full
-    /// playback restart and cause a brief gap.
+    /// Tracks with matching sample rates and channel counts switch in place.
+    /// A format change or enabling or disabling audio restarts playback at live.
     ///
     /// Emits ``PlayerEventName/trackSelect`` when the selected track is committed,
     /// and ``PlayerEventName/trackSwitch`` when an active rendition switch starts
@@ -437,6 +473,7 @@ public final class Player {
     ///   to disable audio playback.
     /// - Throws: ``SessionError`` if subscribing to the new track fails.
     public func switchAudioTrack(to trackName: String?) async throws {
+        guard !isClosed else { throw SessionError.alreadyClosed }
         let newTrack = try Self.resolveAudioTrack(named: trackName, in: catalog)
         guard newTrack?.name != selectedAudioTrack?.name else { return }
         guard selectedVideoTrack != nil || newTrack != nil else {
@@ -446,14 +483,14 @@ public final class Player {
 
         let wasAudioEnabled = selectedAudioTrack != nil
 
-        guard let playbackPipeline else {
+        guard let controller else {
             selectedAudioTrack = newTrack
             emitTrackSelect(kind: .audio, trackName: newTrack?.name)
             return
         }
 
         if wasAudioEnabled, let newTrack {
-            switch try playbackPipeline.switchAudio(to: newTrack) {
+            switch try controller.switchAudio(to: newTrack) {
             case .handled:
                 selectedAudioTrack = newTrack
                 emitTrackSelect(kind: .audio, trackName: newTrack.name)
@@ -469,9 +506,10 @@ public final class Player {
     }
 
     isolated deinit {
+        guard !isClosed else { return }
         KitLogger.player.debug("Player deinit; stopping any active playback pipeline")
         statsSamplingTask?.cancel()
-        playbackPipeline?.stop(reason: "Player deinit")
+        controller?.stop(reason: "Player deinit")
         events.emit(.playerDestroy)
         pipelineBus.finish()
     }
@@ -479,18 +517,19 @@ public final class Player {
     // MARK: - Private: teardown
 
     private func teardown(permanent: Bool, reason: String) {
-        if let playbackPipeline {
-            tracker.publishStats(playbackPipeline.getStats())
+        if let controller {
+            tracker.publishStats(controller.getStats())
         } else {
             KitLogger.player.debug("Player teardown requested with no active pipeline for \(self.playbackLogDescription), permanent=\(permanent), reason=\(reason)")
         }
         stopStatsSampling()
-        playbackPipeline?.stop(reason: "Player teardown permanent=\(permanent), reason=\(reason)")
-        playbackPipeline = nil
+        controller?.stop(reason: "Player teardown permanent=\(permanent), reason=\(reason)")
+        controller = nil
         tracker.closeOutInFlightStalls()
 
         if permanent {
-            tracker.emitPlaybackEnd(reason: reason)
+            if hasOpenPlayback { tracker.emitPlaybackEnd(reason: reason) }
+            hasOpenPlayback = false
             tracker.reset()
             isPaused = false
         }
@@ -503,19 +542,30 @@ public final class Player {
 
     // MARK: - Private: play() helpers
 
-    private func makePlaybackPipeline() throws -> PlaybackPipeline {
+    private func makePlaybackController() throws -> PlaybackController {
         guard hasVideoTrack || hasAudioTrack else {
             throw SessionError.noTracksSelected
         }
-        return try PlaybackPipeline(
-            mediaSource: catalog.mediaSource,
+        return try PlaybackController(
+            mediaSource: mediaSource,
             videoTrack: selectedVideoTrack,
             audioTrack: selectedAudioTrack,
             targetBuffering: targetBuffering,
             volume: storedAudioVolume,
             videoLayer: videoLayer,
             tracker: tracker,
-            pipelineBus: pipelineBus
+            pipelineBus: pipelineBus,
+            onEnd: { [weak self] finished in
+                guard let self, self.controller === finished else { return }
+                self.teardown(permanent: false, reason: "media ended")
+                self.hasOpenPlayback = false
+                self.tracker.emitPlaybackEnd()
+            },
+            onAudioLoss: { [weak self] active in
+                guard let self, self.controller === active else { return }
+                self.selectedAudioTrack = nil
+                self.emitTrackSelect(kind: .audio, trackName: nil)
+            }
         )
     }
 
@@ -536,8 +586,8 @@ public final class Player {
     }
 
     private func publishStatsSample() {
-        guard let playbackPipeline else { return }
-        tracker.publishStats(playbackPipeline.getStats())
+        guard let controller else { return }
+        tracker.publishStats(controller.getStats())
     }
 
     // MARK: - Private: helpers

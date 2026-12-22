@@ -19,6 +19,7 @@ struct VideoPresentationHorizon {
     // ~30 fps; used when no per-frame duration or interval is available.
     private static let fallbackFrameDurationUs: UInt64 = 33_333
 
+    private var earliestSubmittedPTSUs: UInt64?
     private(set) var latestSubmittedPTSUs: UInt64?
     private(set) var submittedHorizonEndUs: UInt64?
     private(set) var isStalled = false
@@ -36,19 +37,41 @@ struct VideoPresentationHorizon {
             return .ignored
         }
 
-        let observedIntervalUs = latestSubmittedPTSUs.flatMap { previousPTSUs in
-            presentationTimeUs > previousPTSUs ? presentationTimeUs - previousPTSUs : nil
-        }
-        let durationUs =
-            Self.sampleDurationUs(sampleBuffer)
+        return recordSubmission(
+            presentationTimeUs: presentationTimeUs,
+            durationUs: durationUs(
+                at: presentationTimeUs,
+                sampleDurationUs: Self.sampleDurationUs(sampleBuffer),
+                frontFrameIntervalUs: frontFrameIntervalUs
+            ),
+            playheadUs: playheadUs
+        )
+    }
+
+    func durationUs(
+        at presentationTimeUs: UInt64, sampleDurationUs: UInt64?, frontFrameIntervalUs: UInt64?
+    ) -> UInt64 {
+        Self.validDurationUs(sampleDurationUs)
             ?? Self.validDurationUs(frontFrameIntervalUs)
-            ?? observedIntervalUs
+            ?? observedIntervalUs(at: presentationTimeUs)
             ?? latestSubmittedIntervalUs
             ?? Self.fallbackFrameDurationUs
+    }
 
+    private func observedIntervalUs(at presentationTimeUs: UInt64) -> UInt64? {
+        guard let previous = latestSubmittedPTSUs, presentationTimeUs > previous else { return nil }
+        return presentationTimeUs - previous
+    }
+
+    @discardableResult
+    mutating func recordSubmission(
+        presentationTimeUs: UInt64, durationUs: UInt64, playheadUs: UInt64
+    ) -> VideoSubmissionDecision {
+        let observedIntervalUs = observedIntervalUs(at: presentationTimeUs)
         if let observedIntervalUs {
             latestSubmittedIntervalUs = observedIntervalUs
         }
+        earliestSubmittedPTSUs = min(earliestSubmittedPTSUs ?? presentationTimeUs, presentationTimeUs)
         if let latestSubmittedPTSUs {
             if presentationTimeUs > latestSubmittedPTSUs {
                 self.latestSubmittedPTSUs = presentationTimeUs
@@ -70,6 +93,12 @@ struct VideoPresentationHorizon {
         return .stallEnded(endUs: candidateEndUs)
     }
 
+    func takeoverPositionUs(playheadUs: UInt64, targetBufferingUs: UInt64) -> UInt64 {
+        guard let earliestSubmittedPTSUs, let latestSubmittedPTSUs else { return playheadUs }
+        let targetUs = latestSubmittedPTSUs - min(latestSubmittedPTSUs, targetBufferingUs)
+        return max(playheadUs, earliestSubmittedPTSUs, targetUs)
+    }
+
     mutating func evaluateStallStart(at playheadUs: UInt64) -> VideoPresentationDecision {
         guard !isStalled else {
             return .alreadyStalled
@@ -87,6 +116,7 @@ struct VideoPresentationHorizon {
     /// Invalidates AVFoundation-owned presentation coverage while preserving an
     /// already-active public stall until replacement coverage is submitted.
     mutating func resetCoverage() {
+        earliestSubmittedPTSUs = nil
         latestSubmittedPTSUs = nil
         submittedHorizonEndUs = nil
         latestSubmittedIntervalUs = nil
@@ -110,7 +140,7 @@ struct VideoPresentationHorizon {
         return UInt64(scaledDelay)
     }
 
-    private static func sampleDurationUs(_ sampleBuffer: CMSampleBuffer) -> UInt64? {
+    static func sampleDurationUs(_ sampleBuffer: CMSampleBuffer) -> UInt64? {
         validDurationUs(CMSampleBufferGetDuration(sampleBuffer))
     }
 

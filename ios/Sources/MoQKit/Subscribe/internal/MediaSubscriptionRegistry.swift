@@ -79,15 +79,25 @@ final class MediaSubscriptionRegistry: @unchecked Sendable {
         _ request: MediaTrackRequest,
         bufferingPolicy: MediaTrackBufferingPolicy = .unbounded
     ) throws -> MediaFrameStream {
+        try subscribe(request) { $0.subscribe(bufferingPolicy: bufferingPolicy) }
+    }
+
+    func subscribePlayback(_ request: MediaTrackRequest) throws -> PlaybackStream {
+        try subscribe(request) { $0.subscribePlayback() }
+    }
+
+    private func subscribe<Stream>(
+        _ request: MediaTrackRequest, register: (MediaFrameHub) -> Stream?
+    ) throws -> Stream {
         guard request.container != .unknown else {
             throw SessionError.invalidConfiguration("Unsupported media container")
         }
         let key = MediaSubscriptionKey(request)
 
-        let result: Result<MediaFrameStream, Error> = lock.withLock {
+        return lock.withLock {
             if let existing = hubs[key] {
-                if let stream = existing.subscribe(bufferingPolicy: bufferingPolicy) {
-                    return .success(stream)
+                if let stream = register(existing) {
+                    return stream
                 }
                 hubs[key] = nil
             }
@@ -115,13 +125,12 @@ final class MediaSubscriptionRegistry: @unchecked Sendable {
             }
             hubs[key] = created
 
-            guard let stream = created.subscribe(bufferingPolicy: bufferingPolicy) else {
+            guard let stream = register(created) else {
                 hubs[key] = nil
                 preconditionFailure("Newly created MediaFrameHub was unexpectedly finished")
             }
-            return .success(stream)
+            return stream
         }
-        return try result.get()
     }
 
     private func removeHub(_ key: MediaSubscriptionKey, matching hub: MediaFrameHub) {
@@ -146,7 +155,12 @@ fileprivate final class MediaFrameHub: @unchecked Sendable {
     private let lock = UnfairLock()
 
     private var consumer: Moq.Media.TrackConsumer?
-    private var continuations: [UUID: Continuation] = [:]
+    private struct Subscriber: Sendable {
+        let yield: @Sendable (PlaybackPacket) -> Void
+        let finish: @Sendable (Error?) -> Void
+    }
+
+    private var subscribers: [UUID: Subscriber] = [:]
     private var readTask: Task<Void, Never>?
     private var finished = false
 
@@ -177,28 +191,45 @@ fileprivate final class MediaFrameHub: @unchecked Sendable {
             self?.removeSubscriber(id)
         }
 
-        let didSubscribe = lock.withLock { () -> Bool in
-            guard !finished else {
-                return false
-            }
-
-            continuations[id] = continuation
-            guard readTask == nil else { return true }
-
-            let task = Task.detached { [weak self] in
-                guard let self else { return }
-                await self.readFrames()
-            }
-            readTask = task
-            return true
-        }
-
-        guard didSubscribe else {
+        let subscriber = Subscriber(
+            yield: { _ = continuation.yield($0.frame) },
+            finish: { continuation.finish(throwing: $0) }
+        )
+        guard register(subscriber, id: id) else {
             continuation.finish()
             return nil
         }
-
         return stream
+    }
+
+    func subscribePlayback() -> PlaybackStream? {
+        let id = UUID()
+        let buffer = PlaybackPacketBuffer { [weak self] in self?.removeSubscriber(id) }
+        let subscriber = Subscriber(
+            yield: { buffer.enqueue($0) },
+            finish: { buffer.finish($0) }
+        )
+        guard register(subscriber, id: id) else {
+            buffer.finish(nil)
+            return nil
+        }
+        return PlaybackStream(frames: buffer.frames) { [weak self] in
+            self?.removeSubscriber(id)
+        }
+    }
+
+    private func register(_ subscriber: Subscriber, id: UUID) -> Bool {
+        lock.withLock {
+            guard !finished else { return false }
+            subscribers[id] = subscriber
+            if readTask == nil {
+                readTask = Task.detached { [weak self] in
+                    guard let self else { return }
+                    await self.readFrames()
+                }
+            }
+            return true
+        }
     }
 
     deinit {
@@ -225,7 +256,8 @@ fileprivate final class MediaFrameHub: @unchecked Sendable {
                 }
                 guard !Task.isCancelled else { break }
                 if case .frame(let frame) = read {
-                    yield(try MediaFrame(frame))
+                    let arrivalNanos = DispatchTime.now().uptimeNanoseconds
+                    yield(PlaybackPacket(frame: try MediaFrame(frame), arrivalNanos: arrivalNanos))
                 }
             }
 
@@ -241,31 +273,29 @@ fileprivate final class MediaFrameHub: @unchecked Sendable {
         lock.withLock { consumer }
     }
 
-    private func yield(_ frame: MediaFrame) {
-        let sinks = lock.withLock {
-            Array(continuations.values)
-        }
-        sinks.forEach { $0.yield(frame) }
+    private func yield(_ packet: PlaybackPacket) {
+        let sinks = lock.withLock { Array(subscribers.values) }
+        sinks.forEach { $0.yield(packet) }
     }
 
     private func removeSubscriber(_ id: UUID) {
         let result = lock.withLock { () -> (
-            continuation: Continuation?,
+            subscriber: Subscriber?,
             shouldStop: Bool,
             task: Task<Void, Never>?
         ) in
-            let continuation = continuations.removeValue(forKey: id)
-            guard continuations.isEmpty, !finished else {
-                return (continuation, false, nil)
+            let subscriber = subscribers.removeValue(forKey: id)
+            guard subscribers.isEmpty, !finished else {
+                return (subscriber, false, nil)
             }
 
             finished = true
             let task = readTask
             readTask = nil
-            return (continuation, true, task)
+            return (subscriber, true, task)
         }
 
-        result.continuation?.finish()
+        result.subscriber?.finish(nil)
         guard result.shouldStop else { return }
 
         currentConsumer()?.cancel()
@@ -276,7 +306,7 @@ fileprivate final class MediaFrameHub: @unchecked Sendable {
     private func finishAll(throwing error: Error?, cancelUpstream: Bool) {
         let result = lock.withLock { () -> (
             didFinish: Bool,
-            continuations: [Continuation],
+            subscribers: [Subscriber],
             task: Task<Void, Never>?
         ) in
             guard !finished else {
@@ -284,11 +314,11 @@ fileprivate final class MediaFrameHub: @unchecked Sendable {
             }
 
             finished = true
-            let continuations = Array(self.continuations.values)
-            self.continuations.removeAll()
+            let subscribers = Array(self.subscribers.values)
+            self.subscribers.removeAll()
             let task = readTask
             readTask = nil
-            return (true, continuations, task)
+            return (true, subscribers, task)
         }
 
         guard result.didFinish else { return }
@@ -298,12 +328,8 @@ fileprivate final class MediaFrameHub: @unchecked Sendable {
         }
         result.task?.cancel()
 
-        for continuation in result.continuations {
-            if let error {
-                continuation.finish(throwing: error)
-            } else {
-                continuation.finish()
-            }
+        for subscriber in result.subscribers {
+            subscriber.finish(error)
         }
 
         onFinished(self)
