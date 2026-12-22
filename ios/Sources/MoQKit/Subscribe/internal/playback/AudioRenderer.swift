@@ -19,11 +19,10 @@ protocol AudioRendererDelegate: AnyObject, Sendable {
 
 /// Audio playback pipeline: ring buffer, AVAudioEngine, and external `AudioDrivenClock`.
 ///
-/// Always acts as the master clock — the render callback drives the shared clock
-/// by setting its time to the current ring buffer read position and toggling its rate
-/// between 0 (underflow) and 1 (playing).
+/// The render callback anchors the shared clock to the first PCM sample's estimated
+/// presentation time and pauses it after the last scheduled sample drains.
 ///
-/// Thread safety: `enqueue(pcm:timestampUs:)` is called from the ingest task,
+/// Thread safety: `enqueue(pcm:timestampUs:)` is called from the playback queue,
 /// while the render callback reads from the audio thread. Both paths are serialized
 /// via `os_unfair_lock`.
 final class AudioRenderer: @unchecked Sendable {
@@ -34,7 +33,16 @@ final class AudioRenderer: @unchecked Sendable {
     private let ringState: RingState
     private let eventBridge: AudioRenderEventBridge
     private weak var delegate: (any AudioRendererDelegate)?
-    private var volume: Float
+    private let engineLock = NSLock()
+    private let recoveryQueue = DispatchQueue(label: "com.swmansion.MoQKit.AudioEngineRecovery")
+    private let renderClockState = AudioRenderClockState()
+    private var observers: [any NSObjectProtocol] = []
+    private var wantsPlayback = false
+    private var interruptionRecovery = AudioInterruptionRecovery()
+    private var interruptionDeadline: DispatchWorkItem?
+    private var stopped = false
+    private var failureMessage: String?
+    private var onFailure: (@Sendable (AudioRenderer, String) -> Void)?
 
     init(
         config: Moq.Media.Audio,
@@ -44,12 +52,12 @@ final class AudioRenderer: @unchecked Sendable {
         initialVolume: Float = 1.0,
         delegate: any AudioRendererDelegate,
         pipelineBus: PipelineBus,
-        stallAttributor: PipelineStallAttributor
+        stallAttributor: PipelineStallAttributor,
+        engine: AVAudioEngine? = nil
     ) throws {
         // Create a temporary decoder only to discover the output format for AVAudioEngine setup.
         let formatDecoder = try AudioDecoder(config: config)
         self.clock = clock
-        self.volume = Self.clampedVolume(initialVolume)
         self.delegate = delegate
 
         let channelCount = Int(config.channelCount)
@@ -60,12 +68,7 @@ final class AudioRenderer: @unchecked Sendable {
         self.ringState = ringState
 
         let bytesPerSample = MemoryLayout<Float32>.size
-        var clockStarted = false
-
-        // Pre-allocate read output buffers (resized per callback as needed)
-        var readOutput: [[Float32]] = (0..<channelCount).map { _ in
-            [Float32](repeating: 0, count: 1024)
-        }
+        let renderClockState = self.renderClockState
 
         let eventBridge = AudioRenderEventBridge(
             delegate: delegate,
@@ -75,82 +78,88 @@ final class AudioRenderer: @unchecked Sendable {
         )
         self.eventBridge = eventBridge
         let sourceNode = AVAudioSourceNode(format: formatDecoder.outputFormat) {
-            _, timestamp, frameCount, audioBufferList -> OSStatus in
+            isSilence, timestamp, frameCount, audioBufferList -> OSStatus in
             let ablPointer = UnsafeMutableAudioBufferListPointer(audioBufferList)
             let requestedFrames = Int(frameCount)
 
-            // Ensure read output buffers are large enough
-            if readOutput[0].count < requestedFrames {
-                readOutput = (0..<channelCount).map { _ in
-                    [Float32](repeating: 0, count: requestedFrames)
+            let requiredBytes = requestedFrames * bytesPerSample
+            guard requestedFrames > 0 else { return noErr }
+            guard ablPointer.count == channelCount, ablPointer.allSatisfy({
+                $0.mNumberChannels == 1 && $0.mData != nil && Int($0.mDataByteSize) >= requiredBytes
+            }) else {
+                isSilence.pointee = ObjCBool(true)
+                for buffer in ablPointer {
+                    buffer.mData?.initializeMemory(as: UInt8.self, repeating: 0, count: Int(buffer.mDataByteSize))
                 }
+                return noErr
             }
 
-            // Read from ring buffer (thread-safe)
-            let (framesRead, ts) = ringState.read(
-                into: &readOutput, frameCount: requestedFrames)
-
-            // Copy to audio buffer list and zero-fill any shortfall
-            for (ch, buf) in ablPointer.enumerated() {
-                guard let dst = buf.mData, ch < channelCount else { continue }
-                readOutput[ch].withUnsafeBufferPointer { srcBuf in
-                    dst.copyMemory(
-                        from: UnsafeRawPointer(srcBuf.baseAddress!),
-                        byteCount: framesRead * bytesPerSample)
-                }
-                if framesRead < requestedFrames {
-                    (dst + framesRead * bytesPerSample).initializeMemory(
-                        as: UInt8.self, repeating: 0,
-                        count: (requestedFrames - framesRead) * bytesPerSample)
-                }
+            let (framesRead, firstTimestampUs, endTimestampUs) = ringState.read(
+                into: ablPointer, frameCount: requestedFrames)
+            isSilence.pointee = ObjCBool(framesRead == 0)
+            let copiedBytes = framesRead * bytesPerSample
+            for buffer in ablPointer {
+                (buffer.mData! + copiedBytes).initializeMemory(
+                    as: UInt8.self, repeating: 0, count: requiredBytes - copiedBytes)
             }
 
+            let callbackHostTime = CMClockGetTime(CMClockGetHostTimeClock())
             if framesRead > 0 {
-                clock.setTimeUs(ts)
-                let hostTime =
-                    timestamp.pointee.mHostTime > 0 ? timestamp.pointee.mHostTime : nil
-                eventBridge.recordRenderedAudio(
-                    timestampUs: ts,
-                    hostTime: hostTime
-                )
+                let timestamp = timestamp.pointee
+                let renderHostTime = timestamp.mFlags.contains(.hostTimeValid) && timestamp.mHostTime > 0
+                    ? CMClockMakeHostTimeFromSystemUnits(timestamp.mHostTime)
+                    : callbackHostTime
+                // The HAL timestamp may already be ahead of callback time. Use it as
+                // a lower bound on presentation rather than adding the full delay to it.
+                let presentationStart = max(renderHostTime, CMTimeAdd(
+                    callbackHostTime, MediaClockTime.cmTime(timestampUs: renderClockState.latencyUs)))
+                let presentationEnd = CMTimeAdd(
+                    presentationStart, CMTime(value: Int64(framesRead), timescale: Int32(sampleRate)))
+                clock.anchorAudio(timestampUs: firstTimestampUs, at: presentationStart)
+                renderClockState.endHostTime = presentationEnd
+                renderClockState.endTimestampUs = endTimestampUs
+                let presentationTicks = CMClockConvertHostTimeToSystemUnits(presentationEnd)
+                renderClockState.lastPresentation.store(presentationTicks, ordering: .releasing)
+                eventBridge.recordRenderedAudio(timestampUs: endTimestampUs, hostTime: presentationTicks)
 
-                // Start clock on first real audio data
-                if !clockStarted {
-                    clockStarted = true
-                    clock.setRate(1.0)
+                if !renderClockState.playing {
+                    renderClockState.playing = true
                     eventBridge.recordStall(stalled: false)
                 }
-            } else {
-                // Full underflow: pause clock to prevent drift
-                if clockStarted {
-                    clockStarted = false
-                    clock.setRate(0)
-                    eventBridge.recordStall(stalled: true)
-                }
+            } else if renderClockState.playing, callbackHostTime >= renderClockState.endHostTime {
+                renderClockState.playing = false
+                clock.setRate(0, timeUs: renderClockState.endTimestampUs)
+                eventBridge.recordStall(stalled: true)
             }
 
             return noErr
         }
-        sourceNode.volume = volume
+        sourceNode.volume = Self.clampedVolume(initialVolume)
         self.sourceNode = sourceNode
 
         // AVAudioEngine setup
-        let engine = AVAudioEngine()
+        let engine = engine ?? AVAudioEngine()
         engine.attach(sourceNode)
         engine.connect(sourceNode, to: engine.mainMixerNode, format: formatDecoder.outputFormat)
         engine.prepare()
         self.engine = engine
         eventBridge.renderer = self
+        observeEngineChanges()
 
         KitLogger.player.debug(
             "AudioRenderer created, format = \(formatDecoder.outputFormat)")
     }
 
-    /// Enqueue decoded PCM into the ring buffer. Thread-safe — called from the ingest task.
+    /// Enqueue decoded PCM into the ring buffer. Thread-safe — called from the playback queue.
     @discardableResult
     func enqueue(pcm: AVAudioPCMBuffer, timestampUs: UInt64) -> PcmWriteResult {
         let frameCount = Int(pcm.frameLength)
-        guard frameCount > 0, let channelData = pcm.floatChannelData else {
+        guard frameCount > 0,
+              pcm.format.channelCount == ringState.channels,
+              pcm.format.sampleRate == Double(ringState.rate),
+              !pcm.format.isInterleaved,
+              let channelData = pcm.floatChannelData
+        else {
             return PcmWriteResult(acceptedFrames: 0)
         }
         let result = ringState.write(
@@ -175,15 +184,191 @@ final class AudioRenderer: @unchecked Sendable {
         )
     }
 
+    deinit {
+        observers.forEach(NotificationCenter.default.removeObserver)
+    }
+
+    func setFailureHandler(_ handler: @escaping @Sendable (AudioRenderer, String) -> Void) {
+        engineLock.lock()
+        defer { engineLock.unlock() }
+        guard !stopped else { return }
+        if let failureMessage {
+            handler(self, failureMessage)
+        } else {
+            onFailure = handler
+        }
+    }
+
     func start() throws {
-        try engine.start()
+        engineLock.lock()
+        defer { engineLock.unlock() }
+        guard !stopped, failureMessage == nil else { return }
+        wantsPlayback = true
+        guard interruptionDeadline == nil else { return }
+        try startEngine()
         KitLogger.player.debug("AudioRenderer started")
     }
 
     func stop() {
+        engineLock.lock()
+        defer { engineLock.unlock() }
+        guard !stopped else { return }
+        stopped = true
+        onFailure = nil
+        wantsPlayback = false
+        interruptionDeadline?.cancel()
+        interruptionDeadline = nil
         engine.stop()
+        pauseClock()
         eventBridge.close()
         KitLogger.player.debug("AudioRenderer stopped")
+    }
+
+    private func startEngine() throws {
+        updatePresentationLatency()
+        if !engine.isRunning {
+            try engine.start()
+        }
+        updatePresentationLatency()
+    }
+
+    private func updatePresentationLatency() {
+        // This is the entire downstream estimate. Do not separately add hardware,
+        // IO buffer, or target PCM buffering delays.
+        let seconds = sourceNode.outputPresentationLatency
+        let microseconds = seconds * 1_000_000
+        renderClockState.latency.store(
+            microseconds.isFinite && microseconds > 0 && microseconds < Double(Int64.max)
+                ? UInt64(microseconds) : 0,
+            ordering: .relaxed
+        )
+    }
+
+    private func pauseClock() {
+        if renderClockState.playing {
+            renderClockState.playing = false
+            clock.setRate(0)
+            eventBridge.recordStall(stalled: true)
+        }
+    }
+
+    private func observeEngineChanges() {
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
+        ) { [weak self] _ in
+            self?.scheduleRecovery()
+        })
+        #if os(iOS) || os(tvOS) || os(visionOS)
+        observers.append(center.addObserver(
+            forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil
+        ) { [weak self] _ in
+            self?.scheduleRecovery()
+        })
+        observers.append(center.addObserver(
+            forName: AVAudioSession.interruptionNotification, object: nil, queue: nil
+        ) { [weak self] notification in
+            guard let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: rawType)
+            else { return }
+            switch type {
+            case .began:
+                self?.handleInterruption(.began)
+            case .ended:
+                let rawOptions = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
+                self?.handleInterruption(.ended(shouldResume: options.contains(.shouldResume)))
+            @unknown default:
+                break
+            }
+        })
+        #endif
+    }
+
+    private func handleInterruption(_ event: AudioInterruptionRecovery.Event) {
+        recoveryQueue.async { [weak self] in
+            guard let self else { return }
+            self.engineLock.withLock {
+                self.applyInterruption(event)
+            }
+        }
+    }
+
+    private func applyInterruption(_ event: AudioInterruptionRecovery.Event) {
+        guard !stopped, failureMessage == nil else { return }
+        switch interruptionRecovery.receive(event) {
+        case .ignore:
+            break
+        case .pause:
+            engine.pause()
+            pauseClock()
+            scheduleInterruptionTimeout()
+        case .resume:
+            interruptionDeadline?.cancel()
+            interruptionDeadline = nil
+            recoverEngine()
+        case .fail(let message):
+            interruptionDeadline?.cancel()
+            interruptionDeadline = nil
+            failEngine(message)
+        }
+    }
+
+    private func scheduleInterruptionTimeout() {
+        // The system can omit the end notification. Give video a bounded wait
+        // before reporting terminal audio loss and handing off the clock.
+        let deadline = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.engineLock.withLock {
+                self.applyInterruption(.timedOut)
+            }
+        }
+        interruptionDeadline = deadline
+        recoveryQueue.asyncAfter(deadline: .now() + .seconds(5), execute: deadline)
+    }
+
+    private func scheduleRecovery() {
+        recoveryQueue.async { [weak self] in
+            guard let self else { return }
+            self.engineLock.lock()
+            defer { self.engineLock.unlock() }
+            self.recoverEngine()
+        }
+    }
+
+    private func recoverEngine() {
+        guard wantsPlayback, interruptionDeadline == nil, !stopped else { return }
+        if !engine.isRunning {
+            pauseClock()
+        }
+        do {
+            try startEngine()
+        } catch {
+            failEngine(error.localizedDescription)
+        }
+    }
+
+    private func failEngine(_ message: String) {
+        KitLogger.player.error("AudioRenderer recovery failed: \(message)")
+        wantsPlayback = false
+        failureMessage = message
+        engine.stop()
+        pauseClock()
+        onFailure?(self, message)
+        onFailure = nil
+    }
+
+    /// Only clean EOF drains. Cancellation and errors must release the device immediately.
+    @MainActor
+    func drain() async {
+        let clock = ContinuousClock()
+        let deadline = clock.now + bufferFill + .milliseconds(500)
+        ringState.beginDrain()
+        while clock.now < deadline, !Task.isCancelled {
+            let last = renderClockState.lastPresentation.load(ordering: .acquiring)
+            if diagnosticDepth.frames == 0 && last <= mach_absolute_time() { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
     }
 
     func updateTargetLatency(_ latency: Duration) {
@@ -192,7 +377,8 @@ final class AudioRenderer: @unchecked Sendable {
 
     func setVolume(_ volume: Float) {
         let clamped = Self.clampedVolume(volume)
-        self.volume = clamped
+        engineLock.lock()
+        defer { engineLock.unlock() }
         sourceNode.volume = clamped
     }
 
@@ -209,6 +395,39 @@ final class AudioRenderer: @unchecked Sendable {
     private static func clampedVolume(_ volume: Float) -> Float {
         guard !volume.isNaN else { return 0 }
         return min(max(volume, 0), 1)
+    }
+}
+
+/// The callback owns playback fields while the engine runs. The control path
+/// accesses them only after the engine has stopped rendering.
+private final class AudioRenderClockState: @unchecked Sendable {
+    let latency = ManagedAtomic<UInt64>(0)
+    let lastPresentation = ManagedAtomic<UInt64>(0)
+    var latencyUs: UInt64 { latency.load(ordering: .relaxed) }
+    var playing = false
+    var endHostTime = CMTime.invalid
+    var endTimestampUs: UInt64 = 0
+}
+
+/// One lock-free snapshot of media position and its corresponding host time.
+struct AudioRenderPositionMailbox: Sendable {
+    private static let empty = DoubleWord(first: 0, second: 0)
+    private let position = ManagedAtomic(empty)
+
+    func publish(timestampUs: UInt64, hostTime: UInt64) {
+        position.store(
+            DoubleWord(first: UInt(timestampUs), second: UInt(hostTime)), ordering: .relaxed
+        )
+    }
+
+    func take() -> (timestampUs: UInt64, hostTime: UInt64?)? {
+        let value = position.exchange(Self.empty, ordering: .relaxed)
+        guard value != Self.empty else { return nil }
+        return (UInt64(value.first), value.second == 0 ? nil : UInt64(value.second))
+    }
+
+    func clear() {
+        position.store(Self.empty, ordering: .relaxed)
     }
 }
 
@@ -232,8 +451,8 @@ private final class AudioRenderEventBridge: @unchecked Sendable {
     )
 
     private let isClosed = ManagedAtomic<Bool>(false)
-    private let latestTimestampUs = ManagedAtomic<UInt64>(.max)
-    private let latestHostTime = ManagedAtomic<UInt64>(0)
+    private let queueKey = DispatchSpecificKey<UInt8>()
+    private let position = AudioRenderPositionMailbox()
     private let renderEventTimer: DispatchSourceTimer
     private var trackName = "audio"
     private var stallStartedNanos: UInt64?
@@ -252,6 +471,7 @@ private final class AudioRenderEventBridge: @unchecked Sendable {
 
         let timer = DispatchSource.makeTimerSource(queue: queue)
         self.renderEventTimer = timer
+        queue.setSpecific(key: queueKey, value: 1)
         timer.schedule(
             deadline: .now() + Self.renderEventInterval,
             repeating: Self.renderEventInterval,
@@ -279,17 +499,16 @@ private final class AudioRenderEventBridge: @unchecked Sendable {
 
     @discardableResult
     func clearExpectedPlaybackStart() -> Bool {
-        latestTimestampUs.store(.max, ordering: .releasing)
+        position.clear()
         guard let renderer else { return false }
         return delegate?.audioRendererDidClearExpectedPlaybackStart(renderer) ?? false
     }
 
     func recordRenderedAudio(
         timestampUs: UInt64,
-        hostTime: UInt64?
+        hostTime: UInt64
     ) {
-        latestHostTime.store(hostTime ?? 0, ordering: .relaxed)
-        latestTimestampUs.store(timestampUs, ordering: .releasing)
+        position.publish(timestampUs: timestampUs, hostTime: hostTime)
     }
 
     func recordStall(stalled: Bool) {
@@ -330,15 +549,19 @@ private final class AudioRenderEventBridge: @unchecked Sendable {
     func close() {
         guard !isClosed.exchange(true, ordering: .relaxed) else { return }
         renderEventTimer.cancel()
+        if DispatchQueue.getSpecific(key: queueKey) == nil {
+            queue.sync {}
+        }
         clearExpectedPlaybackStart()
     }
 
     private func emitLatestRenderedAudio() {
         guard !isClosed.load(ordering: .relaxed),
               let renderer,
-              let timestampUs = pendingTimestampUs()
+              let position = position.take()
         else { return }
 
+        let timestampUs = position.timestampUs
         timeline.onPlaybackPosition(Int64(clamping: timestampUs))
         let context = pipelineContext()
         pipelineBus.emit(.frameRendered(
@@ -347,21 +570,12 @@ private final class AudioRenderEventBridge: @unchecked Sendable {
             renderNanos: context.timestampNanos
         ))
         if delegate?.audioRendererHasPendingPlaybackStart(renderer) == true {
-            let hostTime = latestHostTime.load(ordering: .relaxed)
             delegate?.audioRenderer(
                 renderer,
                 didRenderAudioAt: timestampUs,
-                hostTime: hostTime > 0 ? hostTime : nil
+                hostTime: position.hostTime
             )
         }
-    }
-
-    private func pendingTimestampUs() -> UInt64? {
-        let timestampUs = latestTimestampUs.exchange(
-            .max,
-            ordering: .acquiringAndReleasing
-        )
-        return timestampUs == .max ? nil : timestampUs
     }
 
     private func pipelineContext() -> PipelineContext {
@@ -376,15 +590,17 @@ private final class AudioRenderEventBridge: @unchecked Sendable {
 // MARK: - RingState
 
 /// Thread-safe wrapper around `PcmRing` using `os_unfair_lock`.
-/// Shared between the ingest task (writes) and the audio render callback (reads).
+/// Shared between the playback queue (writes) and the audio render callback (reads).
 private final class RingState: @unchecked Sendable {
     private var ringBuffer: PcmRing
     private let lock: UnsafeMutablePointer<os_unfair_lock>
 
     let channels: Int
+    let rate: Int
 
     init(rate: Int, channels: Int, latency: Duration) {
         self.channels = channels
+        self.rate = rate
         self.ringBuffer = PcmRing(
             rate: rate,
             channels: channels,
@@ -412,20 +628,29 @@ private final class RingState: @unchecked Sendable {
     }
 
     func read(
-        into output: inout [[Float32]], frameCount: Int
-    ) -> (framesRead: Int, timestampUs: UInt64) {
+        into output: UnsafeMutableAudioBufferListPointer, frameCount: Int
+    ) -> (framesRead: Int, firstTimestampUs: UInt64, endTimestampUs: UInt64) {
         os_unfair_lock_lock(lock)
-        let framesRead = ringBuffer.read(into: &output, frameCount: frameCount)
-        let ts = ringBuffer.timestampUs
+        let first = ringBuffer.timestampUs
+        let framesRead = ringBuffer.read(frameCount: frameCount) { channel in
+            output[channel].mData!.assumingMemoryBound(to: Float32.self)
+        }
+        let end = ringBuffer.timestampUs
         os_unfair_lock_unlock(lock)
-        return (framesRead, ts)
+        return (framesRead, first, end)
     }
 
     func resize(latency: Duration) {
+        let policy = PcmRingPolicy(maxDurationUs: latency.microsecondsUInt64Clamped)
+        var storage = PcmRing.makeStorage(rate: rate, channels: channels, policy: policy)
         os_unfair_lock_lock(lock)
-        ringBuffer.resize(
-            policy: PcmRingPolicy(maxDurationUs: latency.microsecondsUInt64Clamped)
-        )
+        ringBuffer.resize(policy: policy, storage: &storage)
+        os_unfair_lock_unlock(lock)
+    }
+
+    func beginDrain() {
+        os_unfair_lock_lock(lock)
+        ringBuffer.beginDrain()
         os_unfair_lock_unlock(lock)
     }
 

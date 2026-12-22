@@ -25,17 +25,19 @@ enum AdmissionEffect: Equatable {
 /// whole-GOP eviction, duplicate rejection, and keyframe gating after reset.
 final class FrameBuffer<Payload> {
     private let policy: AdmissionPolicy
+    private let preserveInputOrder: Bool
     private var frames: [PipelineFrame<Payload>] = []
     private var byteCount: UInt64 = 0
     private var keyframeAccepted: Bool
 
     private(set) var currentEpoch: UInt64?
 
-    init(policy: AdmissionPolicy = PipelinePolicies.admission) {
+    init(policy: AdmissionPolicy = PipelinePolicies.admission, preserveInputOrder: Bool = false) {
         precondition(policy.maxBytes > 0)
         precondition(policy.maxFrames > 0)
         precondition(policy.maxDurationUs > 0)
         self.policy = policy
+        self.preserveInputOrder = preserveInputOrder
         self.keyframeAccepted = !policy.requireKeyframeAfterReset
     }
 
@@ -54,7 +56,9 @@ final class FrameBuffer<Payload> {
         if frame.keyframe {
             keyframeAccepted = true
         }
-        let index = frames.firstIndex { existing in
+        // A compressed stream can deliver reference pictures before the pictures
+        // that depend on them, even though their presentation timestamps are later.
+        let index = preserveInputOrder ? frames.endIndex : frames.firstIndex { existing in
             if existing.timestampUs != frame.timestampUs {
                 return existing.timestampUs > frame.timestampUs
             }
@@ -127,14 +131,26 @@ final class FrameBuffer<Payload> {
         )
     }
 
+    var lastTimestampUs: Int64? {
+        preserveInputOrder ? frames.lazy.map(\.timestampUs).max() : frames.last?.timestampUs
+    }
+
     var frontFrameIntervalUs: Int64? {
         guard frames.count >= 2 else { return nil }
-        return max(0, frames[1].timestampUs - frames[0].timestampUs)
+        let interval = frames[1].timestampUs - frames[0].timestampUs
+        return interval > 0 ? interval : nil
+    }
+
+    var lastFrameIntervalUs: Int64? {
+        guard frames.count >= 2 else { return nil }
+        let interval = frames[frames.count - 1].timestampUs - frames[frames.count - 2].timestampUs
+        return interval > 0 ? interval : nil
     }
 
     private var bufferedDurationUs: Int64 {
-        guard let first = frames.first, let last = frames.last else { return 0 }
-        return max(0, last.timestampUs - first.timestampUs)
+        let first = preserveInputOrder ? frames.lazy.map(\.timestampUs).min() : frames.first?.timestampUs
+        guard let first, let last = lastTimestampUs else { return 0 }
+        return last - first
     }
 
     private var isOverflowing: Bool {

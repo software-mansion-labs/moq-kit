@@ -340,6 +340,61 @@ final class PlaybackStatsTrackerLifecycleTests: XCTestCase {
         XCTAssertEqual(latest.errorMessage, "subscribe failed")
     }
 
+    func testArrivalStatsUseHubTimestamp() {
+        let clock = TestPlaybackWallClock()
+        let bus = PipelineBus()
+        let tracker = PlaybackStatsTracker(events: PlayerEventHub(), wallClock: clock, pipelineBus: bus)
+        clock.advance(ms: 500)
+
+        for (arrival, pts) in [(0, 0), (200_000_000, 200_000)] {
+            bus.emit(.frameArrived(
+                context: PipelineContext(trackId: "audio", mediaKind: .audio, timestampNanos: UInt64(arrival)),
+                ptsUs: Int64(pts),
+                groupSequence: nil,
+                frameIndex: nil,
+                bytes: 100
+            ))
+        }
+
+        XCTAssertEqual(tracker.currentStats().audioArrival?.averageInterarrival, .milliseconds(200))
+    }
+
+    func testVideoTakeoverClosesAudioStallAndUsesVideoForRebuffers() {
+        let hub = PlayerEventHub()
+        let tracker = PlaybackStatsTracker(events: hub)
+        let recorder = EventRecorder()
+        let subscription = hub.subscribeInternal { recorder.record($0) }
+        defer { subscription.cancel() }
+        tracker.beginSession(rebufferKind: .audio)
+        tracker.noteStall(kind: .audio, trackName: "audio", stalled: true)
+        tracker.videoPlaybackStarted(
+            context: PlaybackStartContext(
+                kind: .video, trackName: "video", sourceTimestampUs: 0,
+                targetBuffering: .milliseconds(100), trackEpoch: 1
+            ),
+            presentationTimeUs: 0,
+            clockTimeUs: 0,
+            buffer: .milliseconds(100)
+        )
+        tracker.videoTookOver(audioTrackName: "audio")
+        tracker.noteStall(kind: .video, trackName: "video", stalled: true)
+        XCTAssertEqual(recorder.names, [
+            .trackStallStart, .rebufferStart, .trackPlaying, .trackStallEnd,
+            .rebufferEnd, .playbackStart, .trackStallStart, .rebufferStart,
+        ])
+    }
+
+    @MainActor
+    func testCancelDiscardsQueuedStatsCallback() async {
+        let tracker = PlaybackStatsTracker(events: PlayerEventHub())
+        let delivered = XCTestExpectation(description: "cancelled stats callback")
+        delivered.isInverted = true
+        tracker.publishStats(.empty)
+        let subscription = tracker.subscribeStats { _ in delivered.fulfill() }
+        subscription.cancel()
+        await fulfillment(of: [delivered], timeout: 0.05)
+    }
+
     func testSubscribeStatsSkipsInitialEmptyEmit() {
         let hub = PlayerEventHub()
         let tracker = PlaybackStatsTracker(events: hub)
@@ -365,6 +420,27 @@ final class PlayerEventHubTests: XCTestCase {
 
         XCTAssertEqual(recorder.names, [.playbackRequest])
         subscription.cancel()
+    }
+
+    @MainActor
+    func testPublicSubscriptionPreservesOrderAndDiscardsQueuedCallbacksOnCancel() async {
+        let hub = PlayerEventHub()
+        let recorder = EventRecorder()
+        let delivered = XCTestExpectation(description: "ordered callbacks")
+        delivered.expectedFulfillmentCount = 2
+        let live = hub.subscribe { event in
+            recorder.record(event)
+            delivered.fulfill()
+        }
+        let discarded = XCTestExpectation(description: "cancelled event callback")
+        discarded.isInverted = true
+        let cancelled = hub.subscribe { _ in discarded.fulfill() }
+        hub.emit(.playerInit(sessionEvent()))
+        hub.emit(.playbackRequest(sessionEvent()))
+        cancelled.cancel()
+        await fulfillment(of: [delivered, discarded], timeout: 0.05)
+        XCTAssertEqual(recorder.names, [.playerInit, .playbackRequest])
+        live.cancel()
     }
 
     func testSequenceNumbersIncrement() {

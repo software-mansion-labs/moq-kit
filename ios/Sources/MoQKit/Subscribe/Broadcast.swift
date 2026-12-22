@@ -280,6 +280,10 @@ final class BroadcastMediaSource: @unchecked Sendable {
         self.mediaSubscriptions = MediaSubscriptionRegistry(broadcast: consumer)
     }
 
+    func subscribePlayback(_ request: MediaTrackRequest) throws -> PlaybackStream {
+        try mediaSubscriptions.subscribePlayback(request)
+    }
+
     func subscribeMedia(
         _ request: MediaTrackRequest,
         options: MediaTrackOptions = MediaTrackOptions()

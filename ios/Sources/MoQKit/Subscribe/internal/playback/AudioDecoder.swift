@@ -6,10 +6,11 @@ import AVFoundation
 /// Decodes compressed audio (AAC/Opus) to non-interleaved Float32 PCM using `AVAudioConverter`.
 final class AudioDecoder: @unchecked Sendable {
     let outputFormat: AVAudioFormat
-    let framesPerPacket: AVAudioFrameCount
+    private let framesPerPacket: AVAudioFrameCount
 
     private let converter: AVAudioConverter
     private let inputFormat: AVAudioFormat
+    private var isFirstPacket = true
 
     init(config: Moq.Media.Audio) throws {
         let codec = config.codec.lowercased()
@@ -21,7 +22,7 @@ final class AudioDecoder: @unchecked Sendable {
             fpp = 1024
         } else if codec == "opus" {
             formatID = kAudioFormatOpus
-            fpp = 960
+            fpp = 0
         } else {
             throw SessionError.unsupportedCodec(config.codec)
         }
@@ -73,10 +74,23 @@ final class AudioDecoder: @unchecked Sendable {
 
     /// Decode a single compressed audio packet to PCM.
     func decode(payload: Data) throws -> AVAudioPCMBuffer {
+        guard !payload.isEmpty, payload.count <= Int(Int32.max) else {
+            throw SessionError.audioDecoderFailed("Invalid compressed audio packet")
+        }
+        let packetFrames: AVAudioFrameCount
+        if framesPerPacket == 0 {
+            guard let frames = Self.opusPacketFrames(payload, sampleRate: outputFormat.sampleRate) else {
+                throw SessionError.audioDecoderFailed("Invalid Opus packet duration")
+            }
+            packetFrames = frames
+        } else {
+            packetFrames = framesPerPacket
+        }
+
         guard
             let outputBuffer = AVAudioPCMBuffer(
                 pcmFormat: outputFormat,
-                frameCapacity: framesPerPacket
+                frameCapacity: packetFrames
             )
         else {
             throw SessionError.audioDecoderFailed("Failed to allocate output PCM buffer")
@@ -88,14 +102,17 @@ final class AudioDecoder: @unchecked Sendable {
             packetCapacity: 1,
             maximumPacketSize: payload.count
         )
+        guard let packetDescription = compressedBuffer.packetDescriptions else {
+            throw SessionError.audioDecoderFailed("Missing compressed audio packet description")
+        }
         payload.withUnsafeBytes { rawBuf in
             let src = rawBuf.bindMemory(to: UInt8.self)
             compressedBuffer.data.copyMemory(from: src.baseAddress!, byteCount: src.count)
             compressedBuffer.byteLength = UInt32(src.count)
             compressedBuffer.packetCount = 1
-            compressedBuffer.packetDescriptions!.pointee = AudioStreamPacketDescription(
+            packetDescription.pointee = AudioStreamPacketDescription(
                 mStartOffset: 0,
-                mVariableFramesInPacket: 0,
+                mVariableFramesInPacket: framesPerPacket == 0 ? packetFrames : 0,
                 mDataByteSize: UInt32(src.count)
             )
         }
@@ -117,6 +134,59 @@ final class AudioDecoder: @unchecked Sendable {
             throw SessionError.audioDecoderFailed("AVAudioConverter failed: \(msg)")
         }
 
+        if isFirstPacket, framesPerPacket == 0, inputConsumed, status == .inputRanDry {
+            Self.restoreOpusLeadIn(outputBuffer)
+        }
+        isFirstPacket = false
         return outputBuffer
+    }
+
+    /// Some native Opus decoders withhold 2.5 ms on the first packet, even
+    /// with priming disabled. Put that silence before the first decoded sample
+    /// so the next timestamp doesn't insert a gap between contiguous samples.
+    static func restoreOpusLeadIn(_ pcm: AVAudioPCMBuffer) {
+        let missing = Int(pcm.frameCapacity - pcm.frameLength)
+        guard missing > 0, Double(missing) == pcm.format.sampleRate / 400,
+              let channels = pcm.floatChannelData else { return }
+        let bytes = Int(pcm.frameLength) * MemoryLayout<Float>.stride
+        for channel in 0..<Int(pcm.format.channelCount) {
+            let samples = channels[channel]
+            memmove(samples.advanced(by: missing), samples, bytes)
+            samples.initialize(repeating: 0, count: missing)
+        }
+        pcm.frameLength = pcm.frameCapacity
+    }
+
+    /// The Opus TOC encodes the frame duration and the packet's frame count.
+    static func opusPacketFrames(_ payload: Data, sampleRate: Double) -> AVAudioFrameCount? {
+        guard let toc = payload.first else { return nil }
+        let config = Int(toc >> 3)
+        // Units of 2.5 ms, covering SILK, hybrid and CELT configurations.
+        let durationUnits: Int
+        switch config {
+        case 0..<12:
+            durationUnits = config % 4 == 3 ? 24 : 4 << (config % 4)
+        case 12..<16:
+            durationUnits = 4 << (config % 2)
+        default:
+            durationUnits = 1 << (config % 4)
+        }
+
+        let frameCount: Int
+        switch toc & 3 {
+        case 0:
+            frameCount = 1
+        case 1, 2:
+            frameCount = 2
+        default:
+            guard payload.count >= 2 else { return nil }
+            frameCount = Int(payload[payload.startIndex + 1] & 0x3f)
+        }
+
+        let packetUnits = durationUnits * frameCount
+        guard (1...48).contains(packetUnits) else { return nil }
+        let frames = sampleRate * Double(packetUnits) / 400
+        guard frames >= 1, frames <= Double(AVAudioFrameCount.max) else { return nil }
+        return AVAudioFrameCount(frames)
     }
 }

@@ -306,9 +306,31 @@ struct PlaybackLifecycleState: Sendable {
             state.markReady(at: instant)
         }
 
-        guard !hasPlaybackStartEmitted, context.kind == rebufferKind else { return false }
+        return markPlaybackStarted(kind: context.kind)
+    }
+
+    mutating func markPlaybackStarted(kind: MediaFrameKind) -> Bool {
+        guard !hasPlaybackStartEmitted, kind == rebufferKind else { return false }
         hasPlaybackStartEmitted = true
         return true
+    }
+
+    mutating func videoTookOver(
+        hasPlayingVideo: Bool, at instant: PlaybackLifecycleInstant
+    ) -> (
+        endedAudioStall: Bool, endedAudioRebuffer: Bool, startedVideoRebuffer: Bool, startPlayback: Bool
+    )? {
+        guard rebufferKind == .audio else { return nil }
+        let endedAudioRebuffer = isRebuffering
+        let endedAudioStall = recordStall(kind: .audio, stalled: false, at: instant) != nil
+        rebufferKind = .video
+        isRebuffering = stalls.video.active
+        return (
+            endedAudioStall,
+            endedAudioRebuffer,
+            isRebuffering,
+            hasPlayingVideo && markPlaybackStarted(kind: .video)
+        )
     }
 
     /// Subsequent track switch becoming audible/visible (epoch > 1). Seeds stall stats

@@ -10,12 +10,12 @@ struct PlaybackStartContext: Sendable {
 
 /// Owns playback statistics state and emits playback-lifecycle events at the same
 /// call site that mutates state. The bulky counters and timing state live in focused
-/// helpers; this type remains the facade used by Player, PlaybackPipeline, and renderers.
+/// helpers; this type remains the facade used by Player, PlaybackController, and renderers.
 ///
 /// Thread safety: mutable helper state is guarded by `lock`, except for the audio
 /// first-sample handoff, which uses its own gate so the render callback can keep a
 /// non-locking pending-start probe.
-final class PlaybackStatsTracker: MediaFrameObserver, @unchecked Sendable {
+final class PlaybackStatsTracker: @unchecked Sendable {
     private let lock = UnfairLock()
     private let wallClock: any PlaybackWallClock
     private let events: PlayerEventHub
@@ -25,6 +25,7 @@ final class PlaybackStatsTracker: MediaFrameObserver, @unchecked Sendable {
     private var lifecycle = PlaybackLifecycleState()
     private var samples = PlaybackSampleStats()
     private var statsPublisher = PlaybackStatsPublisher()
+    private var lastPlayingVideo: PlayerTrackPlayingEvent?
 
     init(
         events: PlayerEventHub,
@@ -45,7 +46,9 @@ final class PlaybackStatsTracker: MediaFrameObserver, @unchecked Sendable {
     func beginSession(rebufferKind: MediaFrameKind) {
         let instant = nowInstant()
         lock.withLock {
+            samples.reset()
             lifecycle.beginSession(rebufferKind: rebufferKind, at: instant)
+            lastPlayingVideo = nil
         }
         audioStartHandoff.clear()
     }
@@ -53,13 +56,13 @@ final class PlaybackStatsTracker: MediaFrameObserver, @unchecked Sendable {
     /// Called on permanent teardown — fully resets state and notifies subscribers with
     /// an empty snapshot.
     func reset() {
-        let listeners: [PlaybackStatsListener] = lock.withLock {
+        lock.withLock {
             lifecycle.reset()
             samples.reset()
-            return statsPublisher.reset()
+            lastPlayingVideo = nil
+            statsPublisher.reset()
         }
         audioStartHandoff.clear()
-        notify(listeners, stats: .empty)
     }
 
     /// Closes out any in-flight stall — used by Player when emitting playbackEnd /
@@ -71,7 +74,7 @@ final class PlaybackStatsTracker: MediaFrameObserver, @unchecked Sendable {
         }
     }
 
-    // MARK: - Track lifecycle (called by PlaybackPipeline)
+    // MARK: - Track lifecycle (called by PlaybackController)
 
     func emitSubscribeStart(kind: MediaFrameKind, trackName: String, trackEpoch: TrackEpoch) {
         events.emit(
@@ -207,6 +210,23 @@ final class PlaybackStatsTracker: MediaFrameObserver, @unchecked Sendable {
         }
     }
 
+    func videoTookOver(audioTrackName: String) {
+        let instant = nowInstant()
+        let update = lock.withLock {
+            let video = lastPlayingVideo
+            let change = lifecycle.videoTookOver(hasPlayingVideo: video != nil, at: instant)
+            return (change, video)
+        }
+        guard let change = update.0 else { return }
+        let audio = trackEvent(kind: .audio, trackName: audioTrackName)
+        if change.endedAudioStall { events.emit(.trackStallEnd(audio)) }
+        if change.endedAudioRebuffer { events.emit(.rebufferEnd(audio)) }
+        if change.startPlayback, let video = update.1 { events.emit(.playbackStart(video)) }
+        if change.startedVideoRebuffer {
+            events.emit(.rebufferStart(update.1?.track ?? trackEvent(kind: .video)))
+        }
+    }
+
     // MARK: - First-frame playback handoff (audio)
 
     func armAudioPlaybackStart(_ context: PlaybackStartContext) {
@@ -295,17 +315,16 @@ final class PlaybackStatsTracker: MediaFrameObserver, @unchecked Sendable {
         events.emit(.trackPlaying(event))
 
         let instant = nowInstant()
-        if context.trackEpoch == 1 {
-            let shouldEmitPlaybackStart = lock.withLock {
-                lifecycle.recordFirstPlay(context: context, at: instant)
+        let shouldEmitPlaybackStart = lock.withLock {
+            if context.kind == .video { lastPlayingVideo = event }
+            if context.trackEpoch == 1 {
+                return lifecycle.recordFirstPlay(context: context, at: instant)
             }
-            if shouldEmitPlaybackStart {
-                events.emit(.playbackStart(event))
-            }
-        } else {
-            lock.withLock {
-                lifecycle.recordSwitchPlaying(context: context, at: instant)
-            }
+            lifecycle.recordSwitchPlaying(context: context, at: instant)
+            return lifecycle.markPlaybackStarted(kind: context.kind)
+        }
+        if shouldEmitPlaybackStart {
+            events.emit(.playbackStart(event))
         }
     }
 
@@ -332,6 +351,15 @@ final class PlaybackStatsTracker: MediaFrameObserver, @unchecked Sendable {
 
     private func consumePipelineEvent(_ event: PipelineEvent) {
         switch event {
+        case .frameArrived(let context, let ptsUs, _, _, let bytes):
+            lock.withLock {
+                samples.onMediaFrame(
+                    kind: context.mediaKind.mediaFrameKind,
+                    ptsUs: UInt64(clamping: ptsUs),
+                    bytes: bytes,
+                    now: context.timestampNanos
+                )
+            }
         case .frameRendered(let context, _, _):
             if context.mediaKind == .video {
                 recordVideoFrameDisplayed()
@@ -365,7 +393,7 @@ final class PlaybackStatsTracker: MediaFrameObserver, @unchecked Sendable {
         }
     }
 
-    // MARK: - MediaFrameObserver
+    // MARK: - Arrival samples
 
     func onMediaTrackStarted(kind: MediaFrameKind) {
         lock.withLock {
@@ -376,7 +404,7 @@ final class PlaybackStatsTracker: MediaFrameObserver, @unchecked Sendable {
     func onMediaFrame(kind: MediaFrameKind, frame: MediaFrame) {
         lock.withLock {
             let now = nowNs()
-            samples.onMediaFrame(kind: kind, frame: frame, now: now)
+            samples.onMediaFrame(kind: kind, ptsUs: frame.timestampUs, bytes: frame.payload.count, now: now)
         }
     }
 
@@ -411,13 +439,10 @@ final class PlaybackStatsTracker: MediaFrameObserver, @unchecked Sendable {
     /// Called by `Player` on its 1 Hz sampling tick. Replaces the latest stats, recomputes
     /// the full snapshot, and pushes to all stats listeners.
     func publishStats(_ pipelineStats: PlaybackStats) {
-        let update: (PlaybackStats, [PlaybackStatsListener]) = lock.withLock {
-            let instant = nowInstant()
-            let listeners = statsPublisher.publishStats(pipelineStats)
-            let stats = makeStatsLocked(pipeline: pipelineStats, instant: instant)
-            return (stats, listeners)
+        lock.withLock {
+            let stats = makeStatsLocked(pipeline: pipelineStats, instant: nowInstant())
+            statsPublisher.publishStats(pipelineStats, snapshot: stats)
         }
-        notify(update.1, stats: update.0)
     }
 
     func currentStats() -> PlaybackStats {
@@ -427,25 +452,23 @@ final class PlaybackStatsTracker: MediaFrameObserver, @unchecked Sendable {
         }
     }
 
+    func removeStatsListeners() {
+        let removed = lock.withLock { statsPublisher.takeListeners() }
+        withExtendedLifetime(removed) {}
+    }
+
     func subscribeStats(
         _ listener: @escaping PlaybackStatsListener
     ) -> PlayerEventSubscription {
         let id = UUID()
-        let initialStats = lock.withLock { () -> PlaybackStats? in
-            let instant = nowInstant()
-            guard let pipelineStats = statsPublisher.addListener(
-                id: id,
-                listener: listener
-            ) else { return nil }
-
-            return makeStatsLocked(pipeline: pipelineStats, instant: instant)
-        }
-        if let initialStats {
-            Task { @MainActor in
-                listener(initialStats)
+        let delivery = PlayerCallbackDelivery(listener)
+        lock.withLock {
+            if let pipelineStats = statsPublisher.addListener(id: id, listener: delivery) {
+                delivery.enqueue(makeStatsLocked(pipeline: pipelineStats, instant: nowInstant()))
             }
         }
-        return PlayerEventSubscription { [weak self] in
+        return PlayerEventSubscription { [weak self, weak delivery] in
+            delivery?.cancel()
             self?.lock.withLock {
                 self?.statsPublisher.removeListener(id: id)
             }
@@ -518,15 +541,4 @@ final class PlaybackStatsTracker: MediaFrameObserver, @unchecked Sendable {
         wallClock.now(in: .ns)
     }
 
-    private func notify(
-        _ listeners: [PlaybackStatsListener],
-        stats: PlaybackStats
-    ) {
-        guard !listeners.isEmpty else { return }
-        Task { @MainActor in
-            for listener in listeners {
-                listener(stats)
-            }
-        }
-    }
 }

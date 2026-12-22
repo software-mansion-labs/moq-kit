@@ -25,8 +25,8 @@ final class TimestampDomainMapper: @unchecked Sendable {
     func videoOffsetUs(thresholdUs: Int64) -> Int64? {
         precondition(thresholdUs >= 0)
         let timelines = lock.withLock { (audioTimeline, videoTimeline) }
-        guard let audio = timelines.0?.liveEdgeUs(),
-              let video = timelines.1?.liveEdgeUs()
+        guard let audio = timelines.0?.domainOrigin(),
+              let video = timelines.1?.domainOrigin()
         else { return nil }
         let result = audio.subtractingReportingOverflow(video)
         guard !result.overflow else { return nil }
@@ -35,8 +35,11 @@ final class TimestampDomainMapper: @unchecked Sendable {
     }
 
     func audioTimeUs(videoTimeUs: UInt64, thresholdUs: Int64) -> UInt64 {
-        guard let offset = videoOffsetUs(thresholdUs: thresholdUs),
-              videoTimeUs <= UInt64(Int64.max)
+        Self.audioTimeUs(videoTimeUs: videoTimeUs, offsetUs: videoOffsetUs(thresholdUs: thresholdUs))
+    }
+
+    static func audioTimeUs(videoTimeUs: UInt64, offsetUs: Int64?) -> UInt64 {
+        guard let offset = offsetUs, videoTimeUs <= UInt64(Int64.max)
         else { return videoTimeUs }
         let result = Int64(videoTimeUs).addingReportingOverflow(offset)
         guard !result.overflow, result.partialValue >= 0 else { return videoTimeUs }
@@ -44,8 +47,11 @@ final class TimestampDomainMapper: @unchecked Sendable {
     }
 
     func videoTimeUs(audioTimeUs: UInt64, thresholdUs: Int64) -> UInt64 {
-        guard let offset = videoOffsetUs(thresholdUs: thresholdUs),
-              audioTimeUs <= UInt64(Int64.max)
+        Self.videoTimeUs(audioTimeUs: audioTimeUs, offsetUs: videoOffsetUs(thresholdUs: thresholdUs))
+    }
+
+    static func videoTimeUs(audioTimeUs: UInt64, offsetUs: Int64?) -> UInt64 {
+        guard let offset = offsetUs, audioTimeUs <= UInt64(Int64.max)
         else { return audioTimeUs }
         let result = Int64(audioTimeUs).subtractingReportingOverflow(offset)
         guard !result.overflow, result.partialValue >= 0 else { return audioTimeUs }

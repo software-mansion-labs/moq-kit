@@ -14,7 +14,7 @@ final class FrameBufferTests: XCTestCase {
         XCTAssertEqual(buffer.depth().frames, 1)
     }
 
-    func testBufferMaintainsDecodeOrder() {
+    func testBufferDefaultsToPresentationOrder() {
         let buffer = FrameBuffer<String>(
             policy: AdmissionPolicy(requireKeyframeAfterReset: false)
         )
@@ -26,6 +26,24 @@ final class FrameBufferTests: XCTestCase {
         XCTAssertEqual(buffer.removeFront()?.timestampUs, 10)
         XCTAssertEqual(buffer.removeFront()?.timestampUs, 20)
         XCTAssertEqual(buffer.removeFront()?.timestampUs, 30)
+    }
+
+    func testCompressedVideoPreservesReferenceOrderAndMeasuresPresentationSpan() {
+        let buffer = FrameBuffer<String>(preserveInputOrder: true)
+        for pts: Int64 in [0, 100, 33, 66] {
+            XCTAssertEqual(
+                buffer.offer(timedBufferFrame(timestampUs: pts, keyframe: pts == 0)), [.admitted]
+            )
+        }
+        XCTAssertEqual(buffer.depth().durationUs, 100)
+        XCTAssertEqual(buffer.lastTimestampUs, 100)
+        XCTAssertEqual(buffer.removeFront()?.timestampUs, 0)
+        XCTAssertNil(buffer.frontFrameIntervalUs)
+        XCTAssertEqual(buffer.depth().durationUs, 67)
+        XCTAssertEqual(buffer.removeFront()?.timestampUs, 100)
+        XCTAssertEqual(buffer.frontFrameIntervalUs, 33)
+        XCTAssertEqual(buffer.removeFront()?.timestampUs, 33)
+        XCTAssertEqual(buffer.removeFront()?.timestampUs, 66)
     }
 
     func testOverflowEvictsWholeOldestGop() {

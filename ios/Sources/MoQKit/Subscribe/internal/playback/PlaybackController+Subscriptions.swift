@@ -1,51 +1,17 @@
 import Foundation
 
 struct PlaybackSubscriptions {
-    var video: MediaTrack?
-    var audio: MediaTrack?
+    var video: PlaybackStream?
+    var audio: PlaybackStream?
 }
 
-/// Holds the previous video rendition alive until the renderer activates or aborts
-/// the pending rendition.
-final class TrackIngestHandle: @unchecked Sendable {
-    private let lock = NSLock()
-    private var task: Task<Void, Never>?
-    private var subscription: MediaTrack?
-
-    init(task: Task<Void, Never>?, subscription: MediaTrack?) {
-        self.task = task
-        self.subscription = subscription
-    }
-
-    func close() {
-        lock.lock()
-        let task = self.task
-        let subscription = self.subscription
-        self.task = nil
-        self.subscription = nil
-        lock.unlock()
-
-        task?.cancel()
-        subscription?.close()
-    }
-
-    func take() -> (task: Task<Void, Never>?, subscription: MediaTrack?) {
-        lock.lock()
-        defer { lock.unlock() }
-        let resources = (task, subscription)
-        task = nil
-        subscription = nil
-        return resources
-    }
-}
-
-extension PlaybackPipeline {
+extension PlaybackController {
     static func makePlaybackSubscriptions(
         videoTrack: VideoTrackInfo?,
         videoEpoch: TrackEpoch,
         audioTrack: AudioTrackInfo?,
         audioEpoch: TrackEpoch,
-        mediaSource: BroadcastMediaSource,
+        mediaSource: any PlaybackSource,
         maxLatency: Duration,
         tracker: PlaybackStatsTracker
     ) throws -> PlaybackSubscriptions {
@@ -62,7 +28,7 @@ extension PlaybackPipeline {
                 "Video track: \(videoTrack.name), codec=\(videoTrack.config.codec), config=\(videoTrack.config.debugDescription), container=\(videoTrack.rawConfig.container.moqKitDescription)"
             )
             do {
-                subscriptions.video = try mediaSource.subscribeMedia(
+                subscriptions.video = try mediaSource.subscribePlayback(
                     MediaTrackRequest(track: videoTrack, targetBuffering: maxLatency)
                 )
             } catch {
@@ -86,7 +52,7 @@ extension PlaybackPipeline {
                 "Audio track: \(audioTrack.name), config = \(audioTrack.config.debugDescription), container=\(audioTrack.rawConfig.container.moqKitDescription)"
             )
             do {
-                subscriptions.audio = try mediaSource.subscribeMedia(
+                subscriptions.audio = try mediaSource.subscribePlayback(
                     MediaTrackRequest(track: audioTrack, targetBuffering: maxLatency)
                 )
             } catch {
@@ -111,10 +77,7 @@ extension PlaybackPipeline {
     static func playbackLatency(
         liveTime: Int64?, currentTimeUs: UInt64
     ) -> Duration? {
-        guard let liveTime, currentTimeUs <= UInt64(Int64.max) else { return nil }
-        let result = liveTime.subtractingReportingOverflow(Int64(currentTimeUs))
-        guard !result.overflow else { return nil }
-        return .microseconds(max(0, result.partialValue))
+        latencyUs(liveTime: liveTime, currentTimeUs: currentTimeUs).map { .microseconds($0) }
     }
 
     static func latencyUs(

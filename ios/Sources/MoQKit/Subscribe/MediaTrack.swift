@@ -203,6 +203,7 @@ public final class MediaTrack: @unchecked Sendable {
     private let media: MediaFrameStream
     private let framesContinuation: AsyncThrowingStream<MediaFrame, Error>.Continuation
     private let stateContinuation: AsyncStream<MediaTrackState>.Continuation
+    private let closeLock = UnfairLock()
     private var readTask: Task<Void, Never>?
 
     init(
@@ -263,9 +264,14 @@ public final class MediaTrack: @unchecked Sendable {
     ///
     /// Safe to call multiple times.
     public func close() {
+        let task = closeLock.withLock {
+            let task = readTask
+            readTask = nil
+            return task
+        }
+        guard let task else { return }
+        task.cancel()
         media.close()
-        readTask?.cancel()
-        readTask = nil
         // Do not yield .closed here — the read task's defer handles that on a normal
         // end, and double-yielding would emit two .closed events to state consumers.
         stateContinuation.finish()
@@ -273,9 +279,6 @@ public final class MediaTrack: @unchecked Sendable {
     }
 
     deinit {
-        media.close()
-        readTask?.cancel()
-        stateContinuation.finish()
-        framesContinuation.finish()
+        close()
     }
 }
