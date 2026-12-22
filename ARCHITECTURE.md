@@ -98,6 +98,41 @@ iOS 17+/macOS 14+ with the display-layer API retained for the older deployment b
 iOS audio decoding is synchronous through `AVAudioConverter`, and its PCM ring stores
 non-interleaved Float32 samples.
 
+On iOS, the main actor owns `Player` and the current `PlaybackController`. Each
+`PlaybackReader` suspends outside the controller's serial queue and commits one packet
+at a time on it. The shared hub stamps arrival before fan-out. A player's private
+`PlaybackPacketBuffer` holds at most 128 compressed packets and 64 MiB per track.
+Overflow is reported on the next retained packet and resets downstream admission.
+The public low-level stream buffering policy is independent of this handoff.
+
+`PlaybackCore` decides completion, target limits and compatible PCM switches.
+`VideoDrainPolicy` decides whether to wait, decode for reference, display or reanchor.
+Keep these decisions synchronous and pass in observed times. AVFoundation callbacks,
+timers and async reads belong in the adapters. Audio leads while selected. Terminal
+audio loss hands the same timebase to video, retaining the native decoder and its
+timestamp offset. A temporary underrun leaves audio in charge. The audio callback
+reads bounded PCM and anchors presentation against host time. The event bridge
+forwards progress and stall transitions outside the render callback. The callback
+publishes media and host time together in one atomic snapshot. Audio interruptions
+have a five-second recovery window. When automatic resumption is unavailable,
+the controller follows the same terminal audio-loss path.
+
+Each track anchors its timestamp domain at the first accepted packet. The video
+live-edge estimate adapts to delivery changes independently of that anchor. A
+publisher discontinuity or track replacement establishes a new origin. Compressed
+video preserves input order for decode dependencies, with presentation timestamps
+used to measure buffered duration and schedule display. A scheduled reference
+picture can be followed by a picture with an earlier presentation timestamp.
+
+A natural end can be replayed. `stopAll()` keeps the selections and observers,
+while `close()` ends the player's lifetime. Session shutdown cancels outstanding
+connection setup. Each publication path has one active owner.
+
+On the sender, `AudioPacketEncoder` shares a sample cursor across input buffers for
+both AAC and Opus. It corrects accumulated capture-clock skew gradually and resets
+on gaps larger than one encoded packet. Format changes rebuild the resampler.
+`PublisherClock` commits a common origin on the first successful write.
+
 The demo apps in `examples/ios/demo/MoQDemo` and `examples/android/demo/MoQDemo` are
 integration references. They exercise player, publisher, and chat/data-track workflows and
 are usually the fastest manual validation path.
