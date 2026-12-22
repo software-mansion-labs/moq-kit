@@ -71,10 +71,9 @@ final class VideoEncoder: @unchecked Sendable {
             value: NSNumber(value: config.maxFrameRate)
         )
 
-        let keyframeIntervalFrames = Int(config.keyframeInterval * config.maxFrameRate)
         VTSessionSetProperty(
-            session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval,
-            value: NSNumber(value: keyframeIntervalFrames)
+            session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+            value: NSNumber(value: config.keyframeInterval)
         )
 
         if let profileLevel = config.profileLevel {
@@ -161,6 +160,7 @@ final class VideoEncoder: @unchecked Sendable {
         }
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard pts.isNumeric else { return }
 
         var initData: Data?
         if isKeyframe && !sentInitData {

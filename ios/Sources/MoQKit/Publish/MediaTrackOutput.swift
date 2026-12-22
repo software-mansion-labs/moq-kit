@@ -1,3 +1,4 @@
+import CoreMedia
 import Foundation
 import Moq
 
@@ -17,17 +18,24 @@ final class MediaTrackOutput {
         self.onError = onError
     }
 
-    func write(_ data: Data, initData: Data?, timestampUs: UInt64) {
+    func write(_ data: Data, initData: Data?, presentationTime: CMTime, clock: PublisherClock) {
         lock.lock()
         defer { lock.unlock() }
-        guard !closed else { return }
+        guard !closed, !data.isEmpty, presentationTime.isNumeric else { return }
         do {
-            if producer == nil {
-                guard let initData else { return }
-                producer = try makeProducer(initData)
-                onActive()
+            let isFirstFrame = producer == nil
+            let target: Moq.Media.TrackProducer
+            if let producer {
+                target = producer
+            } else {
+                guard let initData, !initData.isEmpty else { return }
+                target = try makeProducer(initData)
             }
-            try producer?.writeFrame(data, timestamp: Moq.Timestamp(value: timestampUs, scale: 1_000_000))
+            try clock.write(at: presentationTime) { timestampUs in
+                try target.writeFrame(data, timestamp: Moq.Timestamp(value: timestampUs, scale: 1_000_000))
+                producer = target
+                if isFirstFrame { onActive() }
+            }
         } catch {
             closed = true
             producer = nil

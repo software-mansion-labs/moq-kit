@@ -171,6 +171,8 @@ public actor ReplayKitBroadcastPipeline {
     private var session: Session?
     private var publisher: Publisher?
     private var isRunning = false
+    private var startup: Task<Void, Error>?
+    private var shutdown: Task<Void, Never>?
 
     /// Creates a pipeline for one ReplayKit extension publishing session.
     public init(configuration: ReplayKitBroadcastConfiguration) {
@@ -202,7 +204,7 @@ public actor ReplayKitBroadcastPipeline {
     ///
     /// Call this from your extension startup path, typically `broadcastStarted`.
     public func start() async throws {
-        guard !isRunning else {
+        guard startup == nil, shutdown == nil, !isRunning else {
             throw ReplayKitBroadcastError.alreadyStarted
         }
         guard !configuration.descriptor.relayURL.isEmpty else {
@@ -215,46 +217,77 @@ public actor ReplayKitBroadcastPipeline {
             throw ReplayKitBroadcastError.invalidDescriptor("videoTrackName must not be empty")
         }
 
-        do {
-            let session = Session(url: configuration.descriptor.relayURL)
-            try await session.connect()
-
-            let videoEncoderConfig = await resolvedScreenVideoEncoderConfig()
-
-            let publisher = try Publisher()
-            _ = try publisher.addVideoTrack(
-                name: configuration.videoTrackName,
-                source: videoSource,
-                config: videoEncoderConfig
-            )
-            if let appAudioTrackName = configuration.appAudioTrackName {
-                _ = try publisher.addAudioTrack(
-                    name: appAudioTrackName,
-                    source: appAudioSource,
-                    config: configuration.appAudioEncoder
-                )
+        try Task.checkCancellation()
+        let session = Session(url: configuration.descriptor.relayURL)
+        self.session = session
+        let task = Task {
+            defer { startup = nil }
+            do {
+                try await startPublishing(on: session)
+            } catch {
+                if shutdown == nil {
+                    await tearDown()
+                }
+                throw error
             }
-            if let micAudioTrackName = configuration.micAudioTrackName {
-                _ = try publisher.addAudioTrack(
-                    name: micAudioTrackName,
-                    source: micAudioSource,
-                    config: configuration.micAudioEncoder
-                )
-            }
-
-            try await session.publish(
-                path: configuration.descriptor.broadcastPath,
-                publisher: publisher
-            )
-            try await publisher.start()
-
-            self.session = session
-            self.publisher = publisher
-            self.isRunning = true
-        } catch {
-            await stop()
-            throw error
         }
+        startup = task
+        try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+            Task { await self.stopIfCurrent(session) }
+        }
+        guard self.session === session, isRunning, !Task.isCancelled else {
+            await stopIfCurrent(session)
+            throw CancellationError()
+        }
+    }
+
+    private func stopIfCurrent(_ session: Session) async {
+        guard self.session === session else { return }
+        await stop()
+    }
+
+    private func startPublishing(on session: Session) async throws {
+        try await session.connect()
+        try Task.checkCancellation()
+
+        let videoEncoderConfig = await resolvedScreenVideoEncoderConfig()
+
+        try Task.checkCancellation()
+
+        let publisher = try Publisher()
+        self.publisher = publisher
+        _ = try publisher.addVideoTrack(
+            name: configuration.videoTrackName,
+            source: videoSource,
+            config: videoEncoderConfig
+        )
+        if let appAudioTrackName = configuration.appAudioTrackName {
+            _ = try publisher.addAudioTrack(
+                name: appAudioTrackName,
+                source: appAudioSource,
+                config: configuration.appAudioEncoder
+            )
+        }
+        if let micAudioTrackName = configuration.micAudioTrackName {
+            _ = try publisher.addAudioTrack(
+                name: micAudioTrackName,
+                source: micAudioSource,
+                config: configuration.micAudioEncoder
+            )
+        }
+
+        try await session.publish(
+            path: configuration.descriptor.broadcastPath,
+            publisher: publisher
+        )
+        try Task.checkCancellation()
+        try await publisher.start()
+        try Task.checkCancellation()
+
+        isRunning = true
     }
 
     /// Forwards a ReplayKit sample buffer into the active publish pipeline.
@@ -277,6 +310,24 @@ public actor ReplayKitBroadcastPipeline {
 
     /// Stops publishing and closes the relay session.
     public func stop() async {
+        if let shutdown {
+            await shutdown.value
+            return
+        }
+
+        let startup = self.startup
+        startup?.cancel()
+        isRunning = false
+        let task = Task {
+            defer { shutdown = nil }
+            await tearDown()
+            _ = await startup?.result
+        }
+        shutdown = task
+        await task.value
+    }
+
+    private func tearDown() async {
         let publisher = self.publisher
         self.publisher = nil
 
@@ -284,10 +335,6 @@ public actor ReplayKitBroadcastPipeline {
         self.session = nil
 
         isRunning = false
-
-        videoSource.onFrame = nil
-        appAudioSource.onFrame = nil
-        micAudioSource.onFrame = nil
 
         await publisher?.stop()
         if let session {
@@ -314,6 +361,8 @@ open class MoQReplayKitBroadcastSampleHandler: RPBroadcastSampleHandler {
 
     private static let sampleBufferBacklogLimit = 256
 
+    private let lifecycleLock = NSLock()
+    private var startupID: UUID?
     private var pipeline: ReplayKitBroadcastPipeline?
     private var startupTask: Task<Void, Never>?
     private var sampleBufferTask: Task<Void, Never>?
@@ -390,63 +439,69 @@ open class MoQReplayKitBroadcastSampleHandler: RPBroadcastSampleHandler {
     /// Apps usually customize configuration via the override hooks above rather than
     /// overriding this method directly.
     open override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
-        startupTask?.cancel()
-        stopSamplePump()
-        startupTask = Task { [weak self] in
-            guard let self else { return }
-            var startedPipeline: ReplayKitBroadcastPipeline?
-            do {
-                let configuration = try makeReplayKitBroadcastConfiguration(setupInfo: setupInfo)
-                try Task.checkCancellation()
-                let pipeline = ReplayKitBroadcastPipeline(configuration: configuration)
-                try await pipeline.start()
-                startedPipeline = pipeline
-                try Task.checkCancellation()
-                self.pipeline = pipeline
-                startSamplePump(for: pipeline)
-                replayKitDidStartPublishing(configuration: configuration)
-            } catch is CancellationError {
-                if let startedPipeline {
-                    await startedPipeline.stop()
-                }
-                self.pipeline = nil
-                return
-            } catch {
-                if Task.isCancelled {
-                    if let startedPipeline {
-                        await startedPipeline.stop()
+        lifecycleLock.withLock {
+            let previousStartup = startupTask
+            previousStartup?.cancel()
+            let previousPipeline = pipeline
+            pipeline = nil
+            isPaused = false
+            stopSamplePump()
+
+            let id = UUID()
+            startupID = id
+            startupTask = Task { [weak self] in
+                await previousPipeline?.stop()
+                await previousStartup?.value
+                guard let self, !Task.isCancelled else { return }
+                do {
+                    let configuration = try makeReplayKitBroadcastConfiguration(setupInfo: setupInfo)
+                    try Task.checkCancellation()
+                    let pipeline = ReplayKitBroadcastPipeline(configuration: configuration)
+                    try await pipeline.start()
+                    let committed = lifecycleLock.withLock {
+                        guard self.startupID == id else { return false }
+                        self.pipeline = pipeline
+                        self.startSamplePump(for: pipeline)
+                        return true
                     }
-                    self.pipeline = nil
-                    return
+                    if committed {
+                        replayKitDidStartPublishing(configuration: configuration)
+                    } else {
+                        await pipeline.stop()
+                    }
+                } catch {
+                    guard !Task.isCancelled, lifecycleLock.withLock({ self.startupID == id }) else { return }
+                    finishBroadcastWithError(replayKitNSError(from: error))
                 }
-                self.pipeline = nil
-                stopSamplePump()
-                finishBroadcastWithError(replayKitNSError(from: error))
             }
         }
     }
 
     /// ReplayKit entry point that temporarily pauses sample forwarding.
     open override func broadcastPaused() {
-        isPaused = true
+        lifecycleLock.withLock { isPaused = true }
     }
 
     /// ReplayKit entry point that resumes sample forwarding after a pause.
     open override func broadcastResumed() {
-        isPaused = false
+        lifecycleLock.withLock { isPaused = false }
     }
 
     /// ReplayKit entry point that stops publishing and tears down the pipeline.
     open override func broadcastFinished() {
-        startupTask?.cancel()
-        startupTask = nil
-        stopSamplePump()
-
-        let pipeline = self.pipeline
-        self.pipeline = nil
+        let (pipeline, startupTask) = lifecycleLock.withLock {
+            let resources = (pipeline, startupTask)
+            startupID = nil
+            pipeline = nil
+            startupTask?.cancel()
+            startupTask = nil
+            stopSamplePump()
+            return resources
+        }
 
         Task { [weak self] in
             await pipeline?.stop()
+            await startupTask?.value
             self?.replayKitDidStopPublishing()
         }
     }
@@ -459,8 +514,8 @@ open class MoQReplayKitBroadcastSampleHandler: RPBroadcastSampleHandler {
         _ sampleBuffer: CMSampleBuffer,
         with sampleBufferType: RPSampleBufferType
     ) {
-        guard !isPaused else { return }
-        sampleBufferContinuation?.yield(
+        let continuation = lifecycleLock.withLock { isPaused ? nil : sampleBufferContinuation }
+        continuation?.yield(
             PendingSample(sampleBuffer: sampleBuffer, sampleBufferType: sampleBufferType)
         )
     }
@@ -477,7 +532,7 @@ open class MoQReplayKitBroadcastSampleHandler: RPBroadcastSampleHandler {
         sampleBufferTask = Task { [weak self] in
             for await sample in stream {
                 guard let self else { return }
-                if self.isPaused { continue }
+                if self.lifecycleLock.withLock({ self.isPaused }) { continue }
                 await pipeline.processSampleBuffer(sample.sampleBuffer, type: sample.sampleBufferType)
             }
         }

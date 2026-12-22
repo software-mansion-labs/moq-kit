@@ -38,9 +38,11 @@ public final class DataTrackEmitter: @unchecked Sendable {
             guard let producer, let clock else { return }
             // Each object starts a group, so even writes in the same microsecond need distinct keys.
             let now = CMClockGetTime(CMClockGetHostTimeClock())
-            let timestampUs = max(clock.timestampUs(from: now), lastTimestampUs.map { $0 + 1 } ?? 0)
-            try producer.writeFrame(data, timestamp: Moq.Timestamp(value: timestampUs, scale: 1_000_000))
-            lastTimestampUs = timestampUs
+            try clock.write(at: now) { offset in
+                let timestampUs = max(offset, lastTimestampUs.map { $0 + 1 } ?? 0)
+                try producer.writeFrame(data, timestamp: Moq.Timestamp(value: timestampUs, scale: 1_000_000))
+                lastTimestampUs = timestampUs
+            }
         }
     }
 }

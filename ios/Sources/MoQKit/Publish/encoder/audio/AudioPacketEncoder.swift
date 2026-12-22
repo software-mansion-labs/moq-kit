@@ -2,10 +2,12 @@ import AVFoundation
 import CoreMedia
 import Foundation
 
-/// AAC encoder using `AVAudioConverter`.
-final class AACEncoder: AudioEncoding {
+/// Packetizes PCM into AAC or Opus using a fixed encoder input format.
+final class AudioPacketEncoder {
     private var converter: AVAudioConverter?
     private var resamplingConverter: AVAudioConverter?
+
+    private var cursor = AudioPacketCursor()
 
     let config: AudioEncoderConfig
 
@@ -14,21 +16,38 @@ final class AACEncoder: AudioEncoding {
     }
 
     func encode(_ sampleBuffer: CMSampleBuffer) throws -> [EncodedAudioFrame] {
-        guard let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
-            let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc)
+        guard let description = CMSampleBufferGetFormatDescription(sampleBuffer),
+            let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description),
+            asbd.pointee.mFormatID == kAudioFormatLinearPCM
         else { return [] }
 
-        let inputASBD = asbdPtr.pointee
+        let sourceFormat = AVAudioFormat(cmAudioFormatDescription: description)
+        guard sourceFormat.sampleRate.isFinite, sourceFormat.sampleRate >= 1 else { return [] }
+
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let frameCount = CMSampleBufferGetNumSamples(sampleBuffer)
+        guard pts.isNumeric, frameCount > 0, frameCount <= Int32.max else { return [] }
+        let duration = Double(frameCount) / sourceFormat.sampleRate
+        if let converter, cursor.isDiscontinuous(
+            at: pts,
+            packetDuration: Double(converter.outputFormat.streamDescription.pointee.mFramesPerPacket)
+                / converter.outputFormat.sampleRate
+        ) {
+            stop()
+        }
 
         if converter == nil {
-            try createConverter(inputASBD: inputASBD)
+            try createConverter()
         }
 
-        guard let converter else { return [] }
-        guard let pcmBuffer = asPCMBuffer(sampleBuffer, targetFormat: converter.inputFormat) else {
-            return []
+        guard let converter, let pcmBuffer = asPCMBuffer(
+            sampleBuffer, sourceFormat: sourceFormat, targetFormat: converter.inputFormat
+        ) else {
+            throw SessionError.invalidConfiguration("Could not convert microphone PCM to encoder format")
         }
+
+        cursor.acceptInput(at: pts, duration: duration)
+        guard pcmBuffer.frameLength > 0 else { return [] }
 
         var frames: [EncodedAudioFrame] = []
         var fed = false
@@ -36,7 +55,6 @@ final class AACEncoder: AudioEncoding {
             converter.outputFormat.streamDescription.pointee.mFramesPerPacket
         )
         let maximumPacketSize = max(converter.maximumOutputPacketSize, 4096)
-        var packetsDrained: Int64 = 0
 
         while true {
             let outputBuffer = AVAudioCompressedBuffer(
@@ -58,14 +76,15 @@ final class AACEncoder: AudioEncoding {
 
             if status == .error {
                 let message = error?.localizedDescription ?? "unknown"
-                throw SessionError.invalidConfiguration("AAC conversion failed: \(message)")
+                throw SessionError.invalidConfiguration("Audio conversion failed: \(message)")
             }
 
             guard outputBuffer.byteLength > 0, outputBuffer.packetCount > 0 else { break }
 
-            let offsetSeconds = Double(packetsDrained * outputSamplesPerPacket) / config.sampleRate
-            let currentPTS = CMTimeAdd(pts, CMTime(seconds: offsetSeconds, preferredTimescale: pts.timescale))
-            packetsDrained += 1
+            let currentPTS = cursor.nextPacket(
+                samples: outputSamplesPerPacket,
+                sampleRate: CMTimeScale(converter.outputFormat.sampleRate)
+            )
 
             frames.append(
                 EncodedAudioFrame(
@@ -79,17 +98,21 @@ final class AACEncoder: AudioEncoding {
     }
 
     func buildInitData() -> Data {
-        buildAudioSpecificConfig()
+        switch config.codec {
+        case .aac: buildAudioSpecificConfig()
+        case .opus: buildOpusHead()
+        }
     }
 
     func stop() {
         converter = nil
         resamplingConverter = nil
+        cursor = AudioPacketCursor()
     }
 
     // MARK: - Private
 
-    private func createConverter(inputASBD: AudioStreamBasicDescription) throws {
+    private func createConverter() throws {
         guard
             let inputAVFormat = AVAudioFormat(
                 commonFormat: .pcmFormatFloat32,
@@ -103,10 +126,10 @@ final class AACEncoder: AudioEncoding {
 
         var outputASBD = AudioStreamBasicDescription(
             mSampleRate: config.sampleRate,
-            mFormatID: kAudioFormatMPEG4AAC,
+            mFormatID: config.codec == .aac ? kAudioFormatMPEG4AAC : kAudioFormatOpus,
             mFormatFlags: 0,
             mBytesPerPacket: 0,
-            mFramesPerPacket: 1024,
+            mFramesPerPacket: config.codec == .aac ? 1024 : UInt32(config.sampleRate * 0.020),
             mBytesPerFrame: 0,
             mChannelsPerFrame: config.channels,
             mBitsPerChannel: 0,
@@ -114,11 +137,11 @@ final class AACEncoder: AudioEncoding {
         )
 
         guard let outputAVFormat = AVAudioFormat(streamDescription: &outputASBD) else {
-            throw SessionError.invalidConfiguration("Failed to create AAC output AVAudioFormat")
+            throw SessionError.invalidConfiguration("Failed to create compressed output AVAudioFormat")
         }
 
         guard let converter = AVAudioConverter(from: inputAVFormat, to: outputAVFormat) else {
-            throw SessionError.invalidConfiguration("Failed to create AVAudioConverter for AAC")
+            throw SessionError.invalidConfiguration("Failed to create AVAudioConverter for \(config.codec.rawValue)")
         }
 
         converter.bitRate = Int(config.bitrate)
@@ -150,15 +173,29 @@ final class AACEncoder: AudioEncoding {
         return 15
     }
 
+    /// Build an OpusHead identification header (RFC 7845 §5.1).
+    private func buildOpusHead() -> Data {
+        var head = Data()
+        head.append(contentsOf: [0x4F, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64])  // "OpusHead"
+        head.append(1)  // version
+        head.append(UInt8(config.channels))
+
+        var preSkip: UInt16 = 3840  // standard encoder delay at 48kHz
+        withUnsafeBytes(of: &preSkip) { head.append(contentsOf: $0) }
+
+        var sampleRate = UInt32(config.sampleRate)
+        withUnsafeBytes(of: &sampleRate) { head.append(contentsOf: $0) }
+
+        var outputGain: Int16 = 0
+        withUnsafeBytes(of: &outputGain) { head.append(contentsOf: $0) }
+
+        head.append(0)  // channel mapping family 0
+        return head
+    }
+
     private func asPCMBuffer(
-        _ sampleBuffer: CMSampleBuffer, targetFormat: AVAudioFormat
+        _ sampleBuffer: CMSampleBuffer, sourceFormat: AVAudioFormat, targetFormat: AVAudioFormat
     ) -> AVAudioPCMBuffer? {
-        guard let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
-            let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc)
-        else { return nil }
-
-        guard let sourceFormat = AVAudioFormat(streamDescription: asbd) else { return nil }
-
         let frameCount = CMSampleBufferGetNumSamples(sampleBuffer)
         guard
             let sourceBuffer = AVAudioPCMBuffer(
@@ -177,26 +214,28 @@ final class AACEncoder: AudioEncoding {
         )
         guard status == noErr else { return nil }
 
-        if sourceFormat == targetFormat { return sourceBuffer }
+        if sourceFormat == targetFormat {
+            resamplingConverter = nil
+            return sourceBuffer
+        }
 
-        if resamplingConverter == nil {
+        if resamplingConverter?.inputFormat != sourceFormat {
             resamplingConverter = AVAudioConverter(from: sourceFormat, to: targetFormat)
         }
         guard let formatConverter = resamplingConverter else { return nil }
 
-        let targetFrameCount = AVAudioFrameCount(
-            ceil(Double(frameCount) * targetFormat.sampleRate / sourceFormat.sampleRate) * 2
-        )
+        let targetCapacity = ceil(Double(frameCount) * targetFormat.sampleRate / sourceFormat.sampleRate) * 2
+        guard targetCapacity <= Double(UInt32.max) else { return nil }
         guard
             let targetBuffer = AVAudioPCMBuffer(
                 pcmFormat: targetFormat,
-                frameCapacity: targetFrameCount
+                frameCapacity: AVAudioFrameCount(targetCapacity)
             )
         else { return nil }
 
         var error: NSError?
         var consumed = false
-        formatConverter.convert(to: targetBuffer, error: &error) { _, outStatus in
+        let result = formatConverter.convert(to: targetBuffer, error: &error) { _, outStatus in
             if consumed {
                 outStatus.pointee = .noDataNow
                 return nil
@@ -206,6 +245,6 @@ final class AACEncoder: AudioEncoding {
             return sourceBuffer
         }
 
-        return error == nil ? targetBuffer : nil
+        return result != .error && error == nil ? targetBuffer : nil
     }
 }

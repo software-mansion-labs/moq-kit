@@ -179,7 +179,7 @@ private final class DataTrack {
 ///
 /// let publisher = try Publisher()
 /// let video = try publisher.addVideoTrack(name: "video", source: camera)
-/// try session.publish(path: "live/stream", publisher: publisher)
+/// try await session.publish(path: "live/stream", publisher: publisher)
 /// try await publisher.start()
 /// ```
 ///
@@ -378,6 +378,9 @@ public final class Publisher: @unchecked Sendable {
         for desc in videoDescriptors { desc.track.stopOwned() }
         for desc in audioDescriptors { desc.track.stopOwned() }
         for desc in dataDescriptors { desc.track.stopOwned() }
+        videoDescriptors.removeAll()
+        audioDescriptors.removeAll()
+        dataDescriptors.removeAll()
         activeDataTracks.removeAll()
         if let broadcast {
             if let catalog = try? Moq.Media.CatalogProducer(broadcast: broadcast) {
@@ -459,7 +462,7 @@ public final class Publisher: @unchecked Sendable {
                 do {
                     try encoder.start(onError: output.fail) { frame in
                         output.write(frame.data, initData: frame.initData,
-                                     timestampUs: clock.timestampUs(from: frame.presentationTime))
+                                     presentationTime: frame.presentationTime, clock: clock)
                     }
                 } catch {
                     output.finish()
@@ -507,7 +510,7 @@ public final class Publisher: @unchecked Sendable {
                 do {
                     try encoder.start(onError: output.fail) { frame in
                         output.write(frame.data, initData: frame.initData,
-                                     timestampUs: clock.timestampUs(from: frame.presentationTime))
+                                     presentationTime: frame.presentationTime, clock: clock)
                     }
                 } catch {
                     output.finish()
